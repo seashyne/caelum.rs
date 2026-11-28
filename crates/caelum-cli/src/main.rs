@@ -1192,17 +1192,20 @@ fn cmd_bench(args: &[String]) -> Result<()> {
         let mut x_q8k = vec![BlockQ8_K::default(); nb];
         quantize_row_q8_k(&x, &mut x_q8k);
         let batch = 16usize;
-        let x_batch: Vec<f32> = (0..batch * dim)
+        // The GPU rows below exercise prefill-sized batches (B=64/B=256), so the activation
+        // batch buffer is sized for the largest row rather than for the CPU B=16 GEMM.
+        let max_batch = 256usize;
+        let x_batch: Vec<f32> = (0..max_batch * dim)
             .map(|k| ((k % 19) as f32 - 9.0) * 0.02)
             .collect();
-        let mut x_batch_q8k = vec![BlockQ8_K::default(); batch * nb];
-        for t in 0..batch {
+        let mut x_batch_q8k = vec![BlockQ8_K::default(); max_batch * nb];
+        for t in 0..max_batch {
             quantize_row_q8_k(
                 &x_batch[t * dim..(t + 1) * dim],
                 &mut x_batch_q8k[t * nb..(t + 1) * nb],
             );
         }
-        let mut out_batch = vec![0.0f32; batch * dim];
+        let mut out_batch = vec![0.0f32; max_batch * dim];
         let b_iters = (iters / 4).max(10);
         let flops_gemm = (2 * dim * dim * batch) as f64 * b_iters as f64;
 
@@ -1228,7 +1231,12 @@ fn cmd_bench(args: &[String]) -> Result<()> {
 
                 let tp16 = Instant::now();
                 for _ in 0..b_iters {
-                    backend.matmul_packed_q8k(&packed, &x_batch_q8k, batch, &mut out_batch)?;
+                    backend.matmul_packed_q8k(
+                        &packed,
+                        &x_batch_q8k[..batch * nb],
+                        batch,
+                        &mut out_batch[..batch * dim],
+                    )?;
                 }
                 let dt_p16 = tp16.elapsed().as_secs_f64();
                 println!(
@@ -1254,10 +1262,14 @@ fn cmd_bench(args: &[String]) -> Result<()> {
                     ("GPU Q4_0  B=1 ", &buf_q4, 1, iters),
                     ("GPU Q4_K  B=1 ", &buf_q4k, 1, iters),
                     ("GPU Q4_K  B=16", &buf_q4k, batch, b_iters),
+                    ("GPU Q4_K  B=64", &buf_q4k, 64, (b_iters / 4).max(3)),
+                    ("GPU Q4_K  B=256", &buf_q4k, 256, (b_iters / 16).max(3)),
                     ("GPU Q5_K  B=1 ", &buf_q5k, 1, iters),
                     ("GPU Q5_K  B=16", &buf_q5k, batch, b_iters),
+                    ("GPU Q5_K  B=256", &buf_q5k, 256, (b_iters / 16).max(3)),
                     ("GPU Q6_K  B=1 ", &buf_q6k, 1, iters),
                     ("GPU Q6_K  B=16", &buf_q6k, batch, b_iters),
+                    ("GPU Q6_K  B=256", &buf_q6k, 256, (b_iters / 16).max(3)),
                 ] {
                     let x_in = if batch_sz == 1 { &x[..] } else { &x_batch[..] };
                     let (dt, gpu_out) = gpu.bench_matmul(&buf.as_view(), x_in, batch_sz, run_iters)?;
