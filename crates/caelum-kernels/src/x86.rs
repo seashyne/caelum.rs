@@ -62,6 +62,42 @@ pub unsafe fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
+/// 8-wide AVX2 + F16C dot product between unaligned little-endian f16 bytes and `x: &[f32]`.
+///
+/// `vcvtph2ps` widens eight halfs to f32 per instruction, so this is a plain 8-wide FMA loop
+/// over the converted weights — the same shape as `dot_f32_bytes_avx2` but reading half the
+/// bytes.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn dot_f16_bytes_avx2(raw: &[u8], x: &[f32]) -> f32 {
+    let n = x.len();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    let w_ptr = raw.as_ptr() as *const __m128i;
+    let x_ptr = x.as_ptr();
+
+    while i + 16 <= n {
+        let w0 = _mm256_cvtph_ps(_mm_loadu_si128(w_ptr.add(i / 8)));
+        let w1 = _mm256_cvtph_ps(_mm_loadu_si128(w_ptr.add(i / 8 + 1)));
+        acc0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x_ptr.add(i)), acc0);
+        acc1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x_ptr.add(i + 8)), acc1);
+        i += 16;
+    }
+    while i + 8 <= n {
+        let w = _mm256_cvtph_ps(_mm_loadu_si128(w_ptr.add(i / 8)));
+        acc0 = _mm256_fmadd_ps(w, _mm256_loadu_ps(x_ptr.add(i)), acc0);
+        i += 8;
+    }
+
+    let mut sum = hsum256_ps(_mm256_add_ps(acc0, acc1));
+    while i < n {
+        let b = &raw[i * 2..i * 2 + 2];
+        sum += f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * *x.get_unchecked(i);
+        i += 1;
+    }
+    sum
+}
+
 /// 8-wide AVX2 + FMA dot product between unaligned little-endian f32 bytes and `x: &[f32]`.
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn dot_f32_bytes_avx2(raw: &[u8], x: &[f32]) -> f32 {
@@ -916,4 +952,46 @@ pub unsafe fn dot_q5_k_q8_k_batch4_avx2(
         }
     }
     sumf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use caelum_core::f32_to_f16;
+
+    fn have_avx2_f16c() -> bool {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c")
+    }
+
+    #[test]
+    fn dot_f16_bytes_avx2_matches_scalar() {
+        if !have_avx2_f16c() {
+            return;
+        }
+        // 1003 is deliberately not a multiple of 8 so the scalar tail runs.
+        let n = 1003usize;
+        let mut raw = Vec::with_capacity(n * 2);
+        let mut x = Vec::with_capacity(n);
+        let mut seed = 0x1234_5678_u64;
+        let mut abs_sum = 0.0f32;
+        for i in 0..n {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let w = ((seed >> 40) as f32 / 8_388_608.0) - 1.0;
+            let h = f32_to_f16(w);
+            let back = f16_to_f32(h);
+            raw.extend_from_slice(&h.to_le_bytes());
+            let xv = ((i % 17) as f32 - 8.0) * 0.031_25;
+            x.push(xv);
+            abs_sum += back.abs() * xv.abs();
+        }
+
+        let got = unsafe { dot_f16_bytes_avx2(&raw, &x) };
+        let want = crate::scalar::dot_f16_bytes(&raw, &x);
+        assert!(
+            (got - want).abs() <= 1e-4 * abs_sum.max(1.0),
+            "got={got} want={want} abs_sum={abs_sum}"
+        );
+    }
 }

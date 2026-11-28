@@ -226,7 +226,13 @@ impl CpuBackend {
                 }
                 scalar::dot_f32_bytes(row, x)
             }
-            DType::F16 => scalar::dot_f16_bytes(row, x),
+            DType::F16 => {
+                #[cfg(target_arch = "x86_64")]
+                if self.caps.avx2 && self.caps.f16c {
+                    return unsafe { x86::dot_f16_bytes_avx2(row, x) };
+                }
+                scalar::dot_f16_bytes(row, x)
+            }
             DType::BF16 => scalar::dot_bf16_bytes(row, x),
             DType::Q4_0 => scalar::dot_q4_0_f32(row, x),
             DType::Q4_1 => scalar::dot_q4_1_f32(row, x),
