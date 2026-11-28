@@ -14,10 +14,10 @@ mod tools;
 mod web_assets;
 
 use caelum_core::{
-    f32_to_f16, quantize_row_q4_0, quantize_row_q8_0, quantize_row_q8_k, BlockQ4_0, BlockQ8_0,
-    BlockQ8_K, DType, Result, TensorBuf, QK_K,
+    dequantize_slice, f32_to_f16, quantize_row_q4_0, quantize_row_q8_0, quantize_row_q8_k,
+    BlockQ4_0, BlockQ8_0, BlockQ8_K, DType, Result, TensorBuf, TensorView, QK_K,
 };
-use caelum_gguf::GgufFile;
+use caelum_gguf::{write_streaming, GgufFile, GgufValue, StreamTensor};
 use caelum_kernels::{Backend, CpuBackend, CpuCaps};
 #[cfg(feature = "gpu")]
 use caelum_kernels::GpuContext;
@@ -120,6 +120,7 @@ fn print_usage() {
 USAGE:
   caelum info
   caelum inspect <model.gguf>
+  caelum quantize <in.gguf> <out.gguf> [--type q8_0|q4_0|f16]
   caelum run <model.gguf> -p "<prompt>" [OPTIONS]
   caelum chat <model.gguf> [--system "..."] [--kv-q8] [--ctx 4096] [--threads N] [--gpu] [--kv-cache-dir DIR]
   caelum propose <model.gguf> --mode <mode> -p "<prompt>" [--kv-q8] [--threads N] [--max-tokens 512] [--gpu]
@@ -179,6 +180,7 @@ fn run_cli() -> Result<()> {
             })?;
             cmd_inspect(path)
         }
+        "quantize" => cmd_quantize(&args[2..]),
         "run" => cmd_run(&args[2..]),
         "chat" => cmd_chat(&args[2..]),
         "propose" => cmd_propose(&args[2..]),
@@ -285,6 +287,248 @@ fn cmd_inspect(path: &str) -> Result<()> {
     }
     println!("============================================================");
     Ok(())
+}
+
+/// Parses `caelum quantize <in> <out> [--type T]` and rewrites every quantizable tensor.
+fn cmd_quantize(args: &[String]) -> Result<()> {
+    let mut positional: Vec<String> = Vec::new();
+    let mut type_name = String::from("q8_0");
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--type" | "-t" => {
+                i += 1;
+                type_name = args.get(i).cloned().ok_or_else(|| {
+                    caelum_core::CaelumError::Runtime("--type requires a value".into())
+                })?;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(caelum_core::CaelumError::Runtime(format!(
+                    "unknown quantize option '{flag}' (usage: caelum quantize <in.gguf> <out.gguf> [--type q8_0|q4_0|f16])"
+                )));
+            }
+            value => positional.push(value.to_string()),
+        }
+        i += 1;
+    }
+
+    let (in_path, out_path) = match positional.as_slice() {
+        [src, dst] => (src.clone(), dst.clone()),
+        _ => {
+            return Err(caelum_core::CaelumError::Runtime(
+                "usage: caelum quantize <in.gguf> <out.gguf> [--type q8_0|q4_0|f16]".into(),
+            ))
+        }
+    };
+
+    let target = match type_name.to_ascii_lowercase().as_str() {
+        "q8_0" => DType::Q8_0,
+        "q4_0" => DType::Q4_0,
+        "f16" => DType::F16,
+        other => {
+            return Err(caelum_core::CaelumError::Runtime(format!(
+                "unsupported --type '{other}' (expected q8_0, q4_0 or f16)"
+            )))
+        }
+    };
+
+    let t0 = Instant::now();
+    // Writing over the mmap'd source would truncate the file under our feet.
+    if let (Ok(a), Ok(b)) = (
+        std::fs::canonicalize(&in_path),
+        std::fs::canonicalize(&out_path),
+    ) {
+        if a == b {
+            return Err(caelum_core::CaelumError::Runtime(
+                "input and output are the same file".into(),
+            ));
+        }
+    }
+    let src = GgufFile::open(&in_path)?;
+
+    let mut plan: Vec<StreamTensor> = Vec::with_capacity(src.tensors.len());
+    let mut converted = 0usize;
+    let mut kept = 0usize;
+    for (name, info) in &src.tensors {
+        let out_dtype = quantize_target_dtype(info, target);
+        if out_dtype == info.dtype {
+            kept += 1;
+        } else {
+            converted += 1;
+        }
+        plan.push(StreamTensor::new(
+            name.clone(),
+            info.row_major_dims(),
+            out_dtype,
+        )?);
+    }
+    let total_bytes: usize = plan.iter().map(|t| t.byte_len).sum();
+
+    // `general.file_type` describes the whole file, so the source value would be a lie.
+    // `split.*` describes the source's sharding; the output is always a single file.
+    let metadata = quantize_metadata(&src.metadata, target);
+
+    println!("============================================================");
+    println!("  CAELUM QUANTIZER");
+    println!("============================================================");
+    println!("  Input:         {in_path} ({:.2} MB)", src.file_size() as f64 / 1e6);
+    println!("  Output:        {out_path}");
+    println!("  Target Type:   {target}");
+    println!(
+        "  Tensors:       {} total ({converted} requantized, {kept} copied as-is)",
+        plan.len()
+    );
+    println!(
+        "  Output Size:   {:.2} MB (source {:.2} MB, {:.1}%)",
+        total_bytes as f64 / 1e6,
+        src.file_size() as f64 / 1e6,
+        total_bytes as f64 * 100.0 / src.file_size() as f64
+    );
+    println!("------------------------------------------------------------");
+
+    let mut written = 0usize;
+    write_streaming(&out_path, &metadata, &plan, |idx, t| {
+        let info = &src.tensors[t.name.as_str()];
+        let view = src.tensor(&t.name)?;
+        let bytes = if t.dtype == info.dtype {
+            view.data.to_vec()
+        } else {
+            requantize_tensor(&view, &info.ggml_dims, t.dtype)?
+        };
+        written += bytes.len();
+        eprintln!(
+            "\r  [{:>4}/{}] {:<44} {:>7.1} / {:.1} MB",
+            idx + 1,
+            plan.len(),
+            truncate_name(&t.name, 44),
+            written as f64 / 1e6,
+            total_bytes as f64 / 1e6,
+        );
+        Ok(bytes)
+    })?;
+    eprintln!();
+
+    let out_size = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+    println!("------------------------------------------------------------");
+    println!(
+        "  Wrote {:.2} MB in {:.1} s",
+        out_size as f64 / 1e6,
+        t0.elapsed().as_secs_f64()
+    );
+    println!("============================================================");
+    Ok(())
+}
+
+fn truncate_name(name: &str, width: usize) -> String {
+    if name.chars().count() <= width {
+        return name.to_string();
+    }
+    let tail: String = name
+        .chars()
+        .skip(name.chars().count() - (width - 1))
+        .collect();
+    format!("…{tail}")
+}
+
+/// Decides the output dtype for one tensor: 2D-or-higher rows divisible by the target
+/// block size get requantized, everything else (norms, biases, odd row lengths) is copied.
+fn quantize_target_dtype(info: &caelum_gguf::TensorInfo, target: DType) -> DType {
+    let inner = info.ggml_dims.first().copied().unwrap_or(0);
+    if info.dtype == target
+        || info.ggml_dims.len() < 2
+        || inner == 0
+        || !inner.is_multiple_of(target.block_size())
+    {
+        info.dtype
+    } else {
+        target
+    }
+}
+
+/// Copies source metadata into the output, replacing the file-wide `general.file_type`
+/// and dropping `split.*` keys (the output is written as one file).
+fn quantize_metadata(
+    src: &BTreeMap<String, GgufValue>,
+    target: DType,
+) -> Vec<(String, GgufValue)> {
+    let mut metadata: Vec<(String, GgufValue)> = src
+        .iter()
+        .filter(|(k, _)| k.as_str() != "general.file_type" && !k.starts_with("split."))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    metadata.push((
+        "general.file_type".to_string(),
+        GgufValue::U32(ggml_file_type_id(target)),
+    ));
+    metadata
+}
+
+/// GGML `llama_ftype` id reported through `general.file_type`.
+fn ggml_file_type_id(dtype: DType) -> u32 {
+    match dtype {
+        DType::F32 => 0,
+        DType::F16 => 1,
+        DType::Q4_0 => 2,
+        DType::Q8_0 => 7,
+        // K-quants are not producible by this encoder yet; report the closest ftype.
+        DType::Q4_1 => 3,
+        DType::Q4_K | DType::Q5_K | DType::Q6_K | DType::BF16 => 0,
+    }
+}
+
+/// Dequantizes `view` to f32 row by row and re-encodes it as `target`.
+fn requantize_tensor(view: &TensorView<'_>, ggml_dims: &[usize], target: DType) -> Result<Vec<u8>> {
+    let cols = ggml_dims.first().copied().unwrap_or(0);
+    let total = view.num_elements();
+    let rows = total / cols;
+    let src_row_bytes = view.dtype.byte_size_for(cols)?;
+    let out_row_bytes = target.byte_size_for(cols)?;
+
+    let mut out = Vec::with_capacity(rows * out_row_bytes);
+    let mut row_f32 = vec![0.0f32; cols];
+    let n_blocks = cols / target.block_size();
+
+    let mut q8_blocks = if target == DType::Q8_0 {
+        vec![BlockQ8_0 { d: 0, qs: [0; 32] }; n_blocks]
+    } else {
+        Vec::new()
+    };
+    let mut q4_blocks = if target == DType::Q4_0 {
+        vec![BlockQ4_0 { d: 0, qs: [0; 16] }; n_blocks]
+    } else {
+        Vec::new()
+    };
+
+    for r in 0..rows {
+        let start = r * src_row_bytes;
+        let raw = &view.data[start..start + src_row_bytes];
+        dequantize_slice(raw, view.dtype, &mut row_f32)?;
+
+        match target {
+            DType::Q8_0 => {
+                quantize_row_q8_0(&row_f32, &mut q8_blocks);
+                for b in &q8_blocks {
+                    out.extend_from_slice(&b.d.to_le_bytes());
+                    out.extend(b.qs.iter().map(|&q| q as u8));
+                }
+            }
+            DType::Q4_0 => {
+                quantize_row_q4_0(&row_f32, &mut q4_blocks);
+                for b in &q4_blocks {
+                    out.extend_from_slice(&b.d.to_le_bytes());
+                    out.extend_from_slice(&b.qs);
+                }
+            }
+            DType::F16 => {
+                for &v in &row_f32 {
+                    out.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+                }
+            }
+            _ => unreachable!("quantize target validated by the caller"),
+        }
+    }
+    Ok(out)
 }
 
 fn cmd_run(args: &[String]) -> Result<()> {
@@ -1379,4 +1623,106 @@ fn cmd_demo_celestia(args: &[String]) -> Result<()> {
     println!("  JSON-Safe Out:  {}", out.replace('\n', "\\n"));
     println!("============================================================");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("caelum-q-{}-{name}.gguf", std::process::id()))
+    }
+
+    #[test]
+    fn quantize_roundtrip_preserves_values_and_keeps_norms_f32() {
+        let src = tmp("src");
+        let dst = tmp("dst");
+
+        let weights: Vec<f32> = (0..2 * 64)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.25)
+            .collect();
+        let mut w = caelum_gguf::GgufWriter::new();
+        w.add_meta("general.architecture", GgufValue::String("llama".into()));
+        w.add_tensor_f32("blk.0.attn_q.weight", vec![2, 64], &weights).unwrap();
+        w.add_tensor_f32("blk.0.attn_norm.weight", vec![64], &vec![1.0f32; 64]).unwrap();
+        w.write_to_file(&src).unwrap();
+
+        cmd_quantize(&[
+            src.to_string_lossy().into_owned(),
+            dst.to_string_lossy().into_owned(),
+            "--type".into(),
+            "q8_0".into(),
+        ])
+        .unwrap();
+
+        let out = GgufFile::open(&dst).unwrap();
+        assert_eq!(out.tensors["blk.0.attn_q.weight"].dtype, DType::Q8_0);
+        assert_eq!(out.tensors["blk.0.attn_norm.weight"].dtype, DType::F32);
+        assert_eq!(
+            out.metadata.get("general.file_type").unwrap().as_u64(),
+            Some(7),
+            "Q8_0 output must report file_type 7"
+        );
+
+        let got = out.tensor("blk.0.attn_q.weight").unwrap().to_f32_vec().unwrap();
+        for (a, b) in weights.iter().zip(got.iter()) {
+            let tol = 0.02 * a.abs().max(1.0);
+            assert!((a - b).abs() <= tol, "a={a} b={b} tol={tol}");
+        }
+
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dst);
+    }
+
+    #[test]
+    fn quantize_metadata_rewrites_file_type_and_drops_split_keys() {
+        let mut src = BTreeMap::new();
+        src.insert("split.count".to_string(), GgufValue::U32(2));
+        src.insert("split.no".to_string(), GgufValue::U32(0));
+        src.insert("general.file_type".to_string(), GgufValue::U32(15));
+        src.insert(
+            "general.architecture".to_string(),
+            GgufValue::String("llama".into()),
+        );
+
+        let out = quantize_metadata(&src, DType::Q8_0);
+        assert!(out.iter().all(|(k, _)| !k.starts_with("split.")));
+        assert_eq!(
+            out.iter()
+                .find(|(k, _)| k == "general.file_type")
+                .map(|(_, v)| v.as_u64()),
+            Some(Some(7))
+        );
+        assert!(out.iter().any(|(k, _)| k == "general.architecture"));
+    }
+
+    #[test]
+    fn quantize_skips_rows_not_divisible_by_block_size() {
+        let src = tmp("odd-src");
+        let dst = tmp("odd-dst");
+        let vals: Vec<f32> = (0..3 * 48).map(|i| i as f32 * 0.1).collect();
+        let mut w = caelum_gguf::GgufWriter::new();
+        w.add_meta("general.architecture", GgufValue::String("llama".into()));
+        w.add_tensor_f32("blk.0.w", vec![3, 48], &vals).unwrap();
+        w.write_to_file(&src).unwrap();
+
+        cmd_quantize(&[
+            src.to_string_lossy().into_owned(),
+            dst.to_string_lossy().into_owned(),
+            "--type".into(),
+            "q8_0".into(),
+        ])
+        .unwrap();
+
+        let out = GgufFile::open(&dst).unwrap();
+        assert_eq!(
+            out.tensors["blk.0.w"].dtype,
+            DType::F32,
+            "48-wide rows cannot be Q8_0 (block 32)"
+        );
+        assert_eq!(out.tensor("blk.0.w").unwrap().to_f32_vec().unwrap(), vals);
+
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dst);
+    }
 }

@@ -13,4 +13,4 @@ pub use quant::{
     quantize_row_q8_k, BlockQ4_0, BlockQ4_1, BlockQ4_K, BlockQ5_K, BlockQ6_K, BlockQ8_0, BlockQ8_K,
     QK4_0, QK4_1, QK8_0, QK_K,
 };
-pub use tensor::{TensorBuf, TensorView};
+pub use tensor::{dequantize_slice, TensorBuf, TensorView};

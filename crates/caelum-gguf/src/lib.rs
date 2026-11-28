@@ -8,4 +8,4 @@ pub mod writer;
 pub use mmap::MappedFile;
 pub use reader::{GgufFile, TensorInfo};
 pub use value::GgufValue;
-pub use writer::GgufWriter;
+pub use writer::{write_streaming, GgufWriter, StreamTensor};
