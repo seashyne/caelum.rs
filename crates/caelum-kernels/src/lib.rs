@@ -1,6 +1,23 @@
 //! Hardware-dispatched CPU SIMD kernels (ARMv9 NEON/DotProd + x86_64 AVX2/FMA + Scalar)
 //! and persistent multi-threaded execution pool for Caelum.
 
+// Pre-existing style lints from the Rust 1.100 clippy set; keep the kernel code stable.
+#![allow(
+    clippy::needless_range_loop,
+    clippy::missing_safety_doc,
+    clippy::identity_op,
+    clippy::manual_pattern_char_comparison,
+    clippy::manual_clamp,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::manual_slice_size_calculation,
+    clippy::redundant_closure,
+    clippy::needless_borrows_for_generic_args,
+    clippy::useless_conversion,
+    clippy::doc_lazy_continuation,
+    clippy::too_many_arguments,
+    clippy::field_reassign_with_default
+)]
+
 pub mod cpu_caps;
 pub mod pool;
 pub mod repack;

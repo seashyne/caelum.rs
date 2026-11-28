@@ -9,7 +9,7 @@
 //! - **Packed F16 VRAM KV Cache** (`pack2x16float` / `unpack2x16float` — 2× less VRAM & 2× KV BW!)
 //! - Zero per-token `create_buffer` / `create_bind_group` allocations and single-pass decode!
 
-use crate::llama_qwen::LlamaQwenConfig;
+use crate::llama_qwen::{FfnActivation, LlamaQwenConfig};
 use crate::rope::RopeTable;
 use caelum_core::{CaelumError, DType, Result, TensorView};
 use caelum_gguf::GgufFile;
@@ -56,6 +56,8 @@ struct GpuLayer {
     _w_gate: wgpu::Buffer,
     _w_up: wgpu::Buffer,
     _w_down: wgpu::Buffer,
+    _post_attn_norm: Option<wgpu::Buffer>,
+    _post_ffw_norm: Option<wgpu::Buffer>,
 
     wo_dtype: DType,
     w_gate_dtype: DType,
@@ -70,6 +72,8 @@ struct GpuLayer {
     bg_w_gate: wgpu::BindGroup,
     bg_w_up: wgpu::BindGroup,
     bg_gate_up_swiglu: Option<wgpu::BindGroup>,
+    bg_post_attn_norm: Option<wgpu::BindGroup>,
+    bg_post_ffw_norm: Option<wgpu::BindGroup>,
     bg_w_down: wgpu::BindGroup,
     /// Fused `x += dx; xb = rms_norm(x, next_layer.attn_norm)` (for `l + 1 < num_layers`).
     bg_res_next_attn_norm: Option<wgpu::BindGroup>,
@@ -87,6 +91,10 @@ pub struct WgpuLlamaQwenModel<'a> {
     _cos_sin: wgpu::Buffer,
     half_rope: usize,
     is_neox: bool,
+    _cos_sin_local: Option<wgpu::Buffer>,
+    half_rope_local: usize,
+    is_neox_local: bool,
+    rope_kv_local: Option<wgpu::BindGroup>,
 
     // Packed F16 VRAM KV Cache (`[num_slots * num_layers * max_seq_len * (kv_dim / 2)]` u32)
     num_slots: usize,
@@ -100,7 +108,7 @@ pub struct WgpuLlamaQwenModel<'a> {
     x_buf: wgpu::Buffer,
     _dx_buf: wgpu::Buffer,
     x_last_buf: wgpu::Buffer,
-    _xb_buf: wgpu::Buffer,
+    xb_buf: wgpu::Buffer,
     _q_buf: wgpu::Buffer,
     _k_buf: wgpu::Buffer,
     _v_buf: wgpu::Buffer,
@@ -109,11 +117,13 @@ pub struct WgpuLlamaQwenModel<'a> {
     _hb2_buf: wgpu::Buffer,
     logits_buf: wgpu::Buffer,
     logits_staging: wgpu::Buffer,
+    hidden_staging: wgpu::Buffer,
 
     // Shared pre-baked BindGroups
     bg_layer0_attn_norm: wgpu::BindGroup,
     bg_rope_kv: wgpu::BindGroup,
     bg_rope_kv_slots: wgpu::BindGroup,
+    bg_rope_kv_slots_local: Option<wgpu::BindGroup>,
     bg_gqa: wgpu::BindGroup,
     bg_gqa_slots: wgpu::BindGroup,
     bg_res_add: wgpu::BindGroup,
@@ -125,6 +135,7 @@ pub struct WgpuLlamaQwenModel<'a> {
     arena: UniformArena,
     embed_scratch: Vec<f32>,
     logits_cpu: Vec<f32>,
+    hidden_cpu: Vec<f32>,
     slot_meta_scratch: Vec<u32>,
 }
 
@@ -190,11 +201,22 @@ impl<'a> WgpuLlamaQwenModel<'a> {
         let logits_bytes = (num_slots * config.vocab_size * 4) as u64;
         let logits_buf = gpu.alloc_storage("logits", logits_bytes);
         let logits_staging = gpu.alloc_staging_read("logits_staging", logits_bytes);
+        let hidden_staging = gpu.alloc_staging_read("hidden_staging", (h * 4) as u64);
 
         let rope = RopeTable::new(config.max_seq_len, &config.rope);
         let half_rope = rope.half_dim();
         let is_neox = rope.is_neox();
         let cos_sin = gpu.upload_f32("rope_cos_sin", &rope.packed_cos_sin());
+        // Gemma-3 style dual RoPE: SWA layers use a separate (usually higher-theta) table.
+        let rope_local = config
+            .rope_local
+            .as_ref()
+            .map(|rc| RopeTable::new(config.max_seq_len, rc));
+        let half_rope_local = rope_local.as_ref().map(|r| r.half_dim()).unwrap_or(half_rope);
+        let is_neox_local = rope_local.as_ref().map(|r| r.is_neox()).unwrap_or(is_neox);
+        let cos_sin_local = rope_local
+            .as_ref()
+            .map(|r| gpu.upload_f32("rope_cos_sin_local", &r.packed_cos_sin()));
 
         let mut vram_weight_bytes = 0usize;
         let upload_view = |label: &str, v: TensorView<'_>, total: &mut usize| -> Result<wgpu::Buffer> {
@@ -337,13 +359,28 @@ impl<'a> WgpuLlamaQwenModel<'a> {
             let bg_q_norm = q_norm.as_ref().map(|w| gpu.bind_rw_r_u(&q_buf, w, &arena));
             let bg_k_norm = k_norm.as_ref().map(|w| gpu.bind_rw_r_u(&k_buf, w, &arena));
 
+            // Gemma-2/3 post-attention & post-FFN RMSNorms (applied to `dx` before the residual add).
+            let post_attn_norm = opt_f32_vec(format!("blk.{i}.post_attention_norm.weight"))?
+                .map(|v| gpu.upload_f32(&format!("l{i}.post_attn_norm"), &v));
+            let post_ffw_norm = opt_f32_vec(format!("blk.{i}.post_ffw_norm.weight"))?
+                .map(|v| gpu.upload_f32(&format!("l{i}.post_ffw_norm"), &v));
+            let bg_post_attn_norm = post_attn_norm
+                .as_ref()
+                .map(|w| gpu.bind_rw_r_u(&dx_buf, w, &arena));
+            let bg_post_ffw_norm = post_ffw_norm
+                .as_ref()
+                .map(|w| gpu.bind_rw_r_u(&dx_buf, w, &arena));
+
             // `wo` and `w_down` write to `dx_buf` so fused `residual_rms_norm` has zero aliasing!
             let bg_wo = gpu.bind_matmul(&wo, &attn_out_buf, &dx_buf, &arena);
             let bg_res_ffn_norm = gpu.bind_res_rms(&x_buf, &dx_buf, &ffn_norm, &xb_buf, &arena);
             let bg_w_gate = gpu.bind_matmul(&w_gate, &xb_buf, &hb_buf, &arena);
             let bg_w_up = gpu.bind_matmul(&w_up, &xb_buf, &hb2_buf, &arena);
             let bg_gate_up_swiglu =
-                if wg_v.dtype == DType::Q4_K && wu_v.dtype == DType::Q4_K {
+                if wg_v.dtype == DType::Q4_K
+                    && wu_v.dtype == DType::Q4_K
+                    && matches!(config.activation, FfnActivation::SwiGlu)
+                {
                     Some(gpu.bind_gate_up(&w_gate, &w_up, &xb_buf, &hb_buf, &arena))
                 } else {
                     None
@@ -365,6 +402,8 @@ impl<'a> WgpuLlamaQwenModel<'a> {
                 _w_gate: w_gate,
                 _w_up: w_up,
                 _w_down: w_down,
+                _post_attn_norm: post_attn_norm,
+                _post_ffw_norm: post_ffw_norm,
                 wo_dtype: wo_v.dtype,
                 w_gate_dtype: wg_v.dtype,
                 w_up_dtype: wu_v.dtype,
@@ -376,6 +415,8 @@ impl<'a> WgpuLlamaQwenModel<'a> {
                 bg_w_gate,
                 bg_w_up,
                 bg_gate_up_swiglu,
+                bg_post_attn_norm,
+                bg_post_ffw_norm,
                 bg_w_down,
                 bg_res_next_attn_norm,
             });
@@ -383,12 +424,15 @@ impl<'a> WgpuLlamaQwenModel<'a> {
             gpu.flush_uploads();
         }
         // Move actual `attn_norm` buffers into each layer so they stay alive!
-        for (layer, an_buf) in layers.iter_mut().zip(attn_norms.into_iter()) {
+        for (layer, an_buf) in layers.iter_mut().zip(attn_norms) {
             layer._attn_norm = an_buf;
         }
 
         let bg_rope_kv =
             gpu.bind_rope_kv(&q_buf, &k_buf, &v_buf, &cos_sin, &k_cache, &v_cache, &arena);
+        let rope_kv_local = cos_sin_local.as_ref().map(|cs| {
+            gpu.bind_rope_kv(&q_buf, &k_buf, &v_buf, cs, &k_cache, &v_cache, &arena)
+        });
         let bg_rope_kv_slots = gpu.bind_rope_kv_slots(
             &q_buf,
             &k_buf,
@@ -399,6 +443,18 @@ impl<'a> WgpuLlamaQwenModel<'a> {
             &slot_meta_buf,
             &arena,
         );
+        let bg_rope_kv_slots_local = cos_sin_local.as_ref().map(|cs| {
+            gpu.bind_rope_kv_slots(
+                &q_buf,
+                &k_buf,
+                &v_buf,
+                cs,
+                &k_cache,
+                &v_cache,
+                &slot_meta_buf,
+                &arena,
+            )
+        });
         let bg_gqa = gpu.bind_gqa(&q_buf, &k_cache, &v_cache, &attn_out_buf, &arena);
         let bg_gqa_slots = gpu.bind_gqa_slots(
             &q_buf,
@@ -417,6 +473,7 @@ impl<'a> WgpuLlamaQwenModel<'a> {
         Ok(Self {
             embed_scratch: vec![0.0f32; max_b * h],
             logits_cpu: vec![0.0f32; num_slots * config.vocab_size],
+            hidden_cpu: vec![0.0f32; h],
             slot_meta_scratch: vec![0u32; num_slots * 2],
             config,
             gpu,
@@ -428,6 +485,10 @@ impl<'a> WgpuLlamaQwenModel<'a> {
             _cos_sin: cos_sin,
             half_rope,
             is_neox,
+            _cos_sin_local: cos_sin_local,
+            half_rope_local,
+            is_neox_local,
+            rope_kv_local,
             num_slots,
             k_cache,
             v_cache,
@@ -437,7 +498,7 @@ impl<'a> WgpuLlamaQwenModel<'a> {
             x_buf,
             _dx_buf: dx_buf,
             x_last_buf,
-            _xb_buf: xb_buf,
+            xb_buf,
             _q_buf: q_buf,
             _k_buf: k_buf,
             _v_buf: v_buf,
@@ -446,9 +507,11 @@ impl<'a> WgpuLlamaQwenModel<'a> {
             _hb2_buf: hb2_buf,
             logits_buf,
             logits_staging,
+            hidden_staging,
             bg_layer0_attn_norm,
             bg_rope_kv,
             bg_rope_kv_slots,
+            bg_rope_kv_slots_local,
             bg_gqa,
             bg_gqa_slots,
             bg_res_add,
@@ -499,7 +562,7 @@ impl<'a> WgpuLlamaQwenModel<'a> {
     }
 
     pub fn forward_token(&mut self, token_id: u32, pos: usize, compute_logits: bool) -> Result<&[f32]> {
-        self.forward_batch_slot(0, &[token_id], pos, compute_logits)
+        self.forward_batch_slot(0, &[token_id], pos, compute_logits, false)
     }
 
     pub fn forward_batch(
@@ -508,7 +571,7 @@ impl<'a> WgpuLlamaQwenModel<'a> {
         start_pos: usize,
         compute_last_logits: bool,
     ) -> Result<&[f32]> {
-        self.forward_batch_slot(0, tokens, start_pos, compute_last_logits)
+        self.forward_batch_slot(0, tokens, start_pos, compute_last_logits, false)
     }
 
     /// Runs batched prefill for a specific KV `slot` and returns logits for the last prompt token.
@@ -518,8 +581,20 @@ impl<'a> WgpuLlamaQwenModel<'a> {
         tokens: &[u32],
         start_pos: usize,
     ) -> Result<Vec<f32>> {
-        let logits = self.forward_batch_slot(slot, tokens, start_pos, true)?;
+        let logits = self.forward_batch_slot(slot, tokens, start_pos, true, false)?;
         Ok(logits.to_vec())
+    }
+
+    /// Returns the final post-`output_norm` hidden state of the last token on `slot`
+    /// (used by `/v1/embeddings`, last-token pooling).
+    pub fn forward_hidden_slot(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<Vec<f32>> {
+        let hidden = self.forward_batch_slot(slot, tokens, start_pos, false, true)?;
+        Ok(hidden.to_vec())
     }
 
     /// **True Multi-User Continuous Batching Decode Step**:
@@ -534,7 +609,7 @@ impl<'a> WgpuLlamaQwenModel<'a> {
         debug_assert!(b <= self.num_slots);
         if b == 1 {
             let (slot, tok, pos) = items[0];
-            let logits = self.forward_batch_slot(slot, &[tok], pos, true)?;
+            let logits = self.forward_batch_slot(slot, &[tok], pos, true, false)?;
             return Ok(vec![logits.to_vec()]);
         }
 
@@ -545,14 +620,18 @@ impl<'a> WgpuLlamaQwenModel<'a> {
         let head_dim = self.config.head_dim;
         let vocab = self.config.vocab_size;
         let eps_bits = self.config.rms_norm_eps.to_bits();
-        let inv_sqrt_hd_bits = (1.0f32 / (head_dim as f32).sqrt()).to_bits();
         let layer_kv_u32_stride = self.config.max_seq_len * (kv_dim / 2);
         let slot_kv_u32_stride = self.config.num_layers * layer_kv_u32_stride;
 
         for (t, &(slot, tok, pos)) in items.iter().enumerate() {
             debug_assert!(slot < self.num_slots);
-            self.token_embd
-                .dequantize_row(tok as usize, &mut self.embed_scratch[t * h..(t + 1) * h])?;
+            let row = &mut self.embed_scratch[t * h..(t + 1) * h];
+            self.token_embd.dequantize_row(tok as usize, row)?;
+            if self.config.embed_scale != 1.0 {
+                for v in row.iter_mut() {
+                    *v *= self.config.embed_scale;
+                }
+            }
             self.slot_meta_scratch[t * 2] = (slot * slot_kv_u32_stride) as u32;
             self.slot_meta_scratch[t * 2 + 1] = pos as u32;
         }
@@ -644,38 +723,61 @@ impl<'a> WgpuLlamaQwenModel<'a> {
                     pass.dispatch_workgroups(cnt, 1, 1);
                 }
 
-                // Multi-Slot RoPE + Packed F16 KV Store
+                // Multi-Slot RoPE + Packed F16 KV Store (dual-theta for Gemma-3 SWA layers)
+                let swa = self.config.layer_sliding_window(l);
+                let (half_rope, is_neox) = if self.rope_kv_local.is_some() && swa.is_some() {
+                    (self.half_rope_local, self.is_neox_local)
+                } else {
+                    (self.half_rope, self.is_neox)
+                };
                 let u_rope = self.arena.push_u32x8(
                     self.config.num_heads as u32,
                     self.config.num_kv_heads as u32,
                     head_dim as u32,
-                    self.half_rope as u32,
+                    half_rope as u32,
                     b as u32,
                     (l * layer_kv_u32_stride) as u32,
-                    u32::from(self.is_neox),
+                    u32::from(is_neox),
                     0,
                 );
-                let rope_threads = (self.config.num_heads * self.half_rope).max(kv_dim / 2) as u32;
+                let rope_threads = (self.config.num_heads * half_rope).max(kv_dim / 2) as u32;
                 pass.set_pipeline(&self.gpu.pipelines.rope_kv_store_slots);
-                pass.set_bind_group(0, &self.bg_rope_kv_slots, &[u_rope]);
+                let bg_rope = match (&self.rope_kv_local, swa) {
+                    (Some(_), Some(_)) => self
+                        .bg_rope_kv_slots_local
+                        .as_ref()
+                        .unwrap_or(&self.bg_rope_kv_slots),
+                    _ => &self.bg_rope_kv_slots,
+                };
+                pass.set_bind_group(0, bg_rope, &[u_rope]);
                 pass.dispatch_workgroups(rope_threads.div_ceil(64), b as u32, 1);
 
                 // Multi-Slot Tiled Flash-Attention GQA
-                let u_gqa = self.arena.push_u32x8(
+                let u_gqa = self.arena.push_u32x12([
                     self.config.num_heads as u32,
                     self.config.num_kv_heads as u32,
                     head_dim as u32,
                     b as u32,
                     (l * layer_kv_u32_stride) as u32,
-                    inv_sqrt_hd_bits,
+                    self.config.attn_scale.to_bits(),
+                    swa.unwrap_or(0) as u32,
+                    0,
+                    self.config.attn_logit_softcap.to_bits(),
                     0,
                     0,
-                );
+                    0,
+                ]);
                 pass.set_pipeline(&self.gpu.pipelines.gqa_flash_attn_slots);
                 pass.set_bind_group(0, &self.bg_gqa_slots, &[u_gqa]);
                 pass.dispatch_workgroups(self.config.num_heads as u32, b as u32, 1);
 
                 dispatch_matmul(&self.gpu, &mut pass, &mut self.arena, &layer.bg_wo, layer.wo_dtype, h, q_dim, b)?;
+                if let Some(bg) = &layer.bg_post_attn_norm {
+                    let u = self.arena.push_u32x4(h as u32, b as u32, eps_bits, 0);
+                    pass.set_pipeline(&self.gpu.pipelines.rms_norm_inplace);
+                    pass.set_bind_group(0, bg, &[u]);
+                    pass.dispatch_workgroups(b as u32, 1, 1);
+                }
                 let u_rf = self.arena.push_u32x4(h as u32, b as u32, eps_bits, 0);
                 pass.set_pipeline(&self.gpu.pipelines.residual_rms_norm);
                 pass.set_bind_group(0, &layer.bg_res_ffn_norm, &[u_rf]);
@@ -685,11 +787,21 @@ impl<'a> WgpuLlamaQwenModel<'a> {
                 dispatch_matmul(&self.gpu, &mut pass, &mut self.arena, &layer.bg_w_gate, layer.w_gate_dtype, ffn, h, b)?;
                 dispatch_matmul(&self.gpu, &mut pass, &mut self.arena, &layer.bg_w_up, layer.w_up_dtype, ffn, h, b)?;
                 let u_sw = self.arena.push_u32x4((b * ffn) as u32, 0, 0, 0);
-                pass.set_pipeline(&self.gpu.pipelines.swiglu);
+                let act_pipeline = match self.config.activation {
+                    FfnActivation::GeGlu => &self.gpu.pipelines.geglu,
+                    _ => &self.gpu.pipelines.swiglu,
+                };
+                pass.set_pipeline(act_pipeline);
                 pass.set_bind_group(0, &self.bg_swiglu, &[u_sw]);
                 pass.dispatch_workgroups(((b * ffn) as u32).div_ceil(64), 1, 1);
 
                 dispatch_matmul(&self.gpu, &mut pass, &mut self.arena, &layer.bg_w_down, layer.w_down_dtype, h, ffn, b)?;
+                if let Some(bg) = &layer.bg_post_ffw_norm {
+                    let u = self.arena.push_u32x4(h as u32, b as u32, eps_bits, 0);
+                    pass.set_pipeline(&self.gpu.pipelines.rms_norm_inplace);
+                    pass.set_bind_group(0, bg, &[u]);
+                    pass.dispatch_workgroups(b as u32, 1, 1);
+                }
                 if let Some(bg_next) = &layer.bg_res_next_attn_norm {
                     let u_rn = self.arena.push_u32x4(h as u32, b as u32, eps_bits, 0);
                     pass.set_pipeline(&self.gpu.pipelines.residual_rms_norm);
@@ -717,9 +829,12 @@ impl<'a> WgpuLlamaQwenModel<'a> {
         self.gpu.queue.submit(Some(enc.finish()));
         self.gpu.read_staging_f32(&self.logits_staging, &mut self.logits_cpu[..b * vocab])?;
 
+        let softcap = self.config.final_logit_softcap;
         let mut out = Vec::with_capacity(b);
         for t in 0..b {
-            out.push(self.logits_cpu[t * vocab..(t + 1) * vocab].to_vec());
+            let mut row = self.logits_cpu[t * vocab..(t + 1) * vocab].to_vec();
+            apply_final_softcap(&mut row, softcap);
+            out.push(row);
         }
         Ok(out)
     }
@@ -732,11 +847,16 @@ impl<'a> WgpuLlamaQwenModel<'a> {
         tokens: &[u32],
         start_pos: usize,
         compute_last_logits: bool,
+        hidden_only: bool,
     ) -> Result<&[f32]> {
         debug_assert!(slot < self.num_slots);
         let vocab = self.config.vocab_size;
         if tokens.is_empty() {
-            return Ok(&self.logits_cpu[..vocab]);
+            return if hidden_only {
+                Ok(&self.hidden_cpu)
+            } else {
+                Ok(&self.logits_cpu[..vocab])
+            };
         }
 
         let h = self.config.hidden_size;
@@ -745,7 +865,6 @@ impl<'a> WgpuLlamaQwenModel<'a> {
         let kv_dim = self.config.num_kv_heads * self.config.head_dim;
         let head_dim = self.config.head_dim;
         let eps_bits = self.config.rms_norm_eps.to_bits();
-        let inv_sqrt_hd_bits = (1.0f32 / (head_dim as f32).sqrt()).to_bits();
         // Packed F16 KV stride in `u32` units (2 f16s per u32)
         let layer_kv_u32_stride = self.config.max_seq_len * (kv_dim / 2);
         let slot_kv_u32_base = slot * self.config.num_layers * layer_kv_u32_stride;
@@ -759,8 +878,13 @@ impl<'a> WgpuLlamaQwenModel<'a> {
 
             // 1. Dequantize `b` token embeddings and upload to VRAM `x_buf`
             for (t, &tok) in chunk.iter().enumerate() {
-                self.token_embd
-                    .dequantize_row(tok as usize, &mut self.embed_scratch[t * h..(t + 1) * h])?;
+                let row = &mut self.embed_scratch[t * h..(t + 1) * h];
+                self.token_embd.dequantize_row(tok as usize, row)?;
+                if self.config.embed_scale != 1.0 {
+                    for v in row.iter_mut() {
+                        *v *= self.config.embed_scale;
+                    }
+                }
             }
             self.gpu.write_f32(&self.x_buf, &self.embed_scratch[..b * h]);
 
@@ -861,40 +985,56 @@ impl<'a> WgpuLlamaQwenModel<'a> {
                         pass.dispatch_workgroups(cnt, 1, 1);
                     }
 
-                    // Fused RoPE + Packed F16 VRAM KV Cache Store
+                    // Fused RoPE + Packed F16 VRAM KV Cache Store (dual-theta for Gemma-3 SWA layers)
+                    let swa = self.config.layer_sliding_window(l);
+                    let (half_rope, is_neox, bg_rope_kv) = match (&self.rope_kv_local, swa) {
+                        (Some(bg), Some(_)) => (self.half_rope_local, self.is_neox_local, bg),
+                        _ => (self.half_rope, self.is_neox, &self.bg_rope_kv),
+                    };
                     let u_rope = self.arena.push_u32x8(
                         self.config.num_heads as u32,
                         self.config.num_kv_heads as u32,
                         head_dim as u32,
-                        self.half_rope as u32,
+                        half_rope as u32,
                         chunk_pos as u32,
                         b as u32,
                         (slot_kv_u32_base + l * layer_kv_u32_stride) as u32,
-                        u32::from(self.is_neox),
+                        u32::from(is_neox),
                     );
-                    let rope_threads = (self.config.num_heads * self.half_rope)
+                    let rope_threads = (self.config.num_heads * half_rope)
                         .max(kv_dim / 2) as u32;
                     pass.set_pipeline(&self.gpu.pipelines.rope_kv_store);
-                    pass.set_bind_group(0, &self.bg_rope_kv, &[u_rope]);
+                    pass.set_bind_group(0, bg_rope_kv, &[u_rope]);
                     pass.dispatch_workgroups(rope_threads.div_ceil(64), b as u32, 1);
 
                     // Online Tiled Flash-Attention GQA over Packed F16 KV Cache
-                    let u_gqa = self.arena.push_u32x8(
+                    // (`attn_scale` covers Gemma's query_pre_attn_scalar; softcap is Gemma-2 only)
+                    let u_gqa = self.arena.push_u32x12([
                         self.config.num_heads as u32,
                         self.config.num_kv_heads as u32,
                         head_dim as u32,
                         chunk_pos as u32,
                         b as u32,
                         (slot_kv_u32_base + l * layer_kv_u32_stride) as u32,
-                        inv_sqrt_hd_bits,
+                        self.config.attn_scale.to_bits(),
+                        swa.unwrap_or(0) as u32,
+                        self.config.attn_logit_softcap.to_bits(),
                         0,
-                    );
+                        0,
+                        0,
+                    ]);
                     pass.set_pipeline(&self.gpu.pipelines.gqa_flash_attn);
                     pass.set_bind_group(0, &self.bg_gqa, &[u_gqa]);
                     pass.dispatch_workgroups(self.config.num_heads as u32, b as u32, 1);
 
                     // Output projection (`attn_out -> dx`) + Fused Residual Add & Pre-FFN RMSNorm!
                     dispatch_matmul(&self.gpu, &mut pass, &mut self.arena, &layer.bg_wo, layer.wo_dtype, h, q_dim, b)?;
+                    if let Some(bg) = &layer.bg_post_attn_norm {
+                        let u = self.arena.push_u32x4(h as u32, b as u32, eps_bits, 0);
+                        pass.set_pipeline(&self.gpu.pipelines.rms_norm_inplace);
+                        pass.set_bind_group(0, bg, &[u]);
+                        pass.dispatch_workgroups(b as u32, 1, 1);
+                    }
                     let u_rf = self.arena.push_u32x4(h as u32, b as u32, eps_bits, 0);
                     pass.set_pipeline(&self.gpu.pipelines.residual_rms_norm);
                     pass.set_bind_group(0, &layer.bg_res_ffn_norm, &[u_rf]);
@@ -910,35 +1050,47 @@ impl<'a> WgpuLlamaQwenModel<'a> {
                         dispatch_matmul(&self.gpu, &mut pass, &mut self.arena, &layer.bg_w_gate, layer.w_gate_dtype, ffn, h, b)?;
                         dispatch_matmul(&self.gpu, &mut pass, &mut self.arena, &layer.bg_w_up, layer.w_up_dtype, ffn, h, b)?;
                         let u_sw = self.arena.push_u32x4((b * ffn) as u32, 0, 0, 0);
-                        pass.set_pipeline(&self.gpu.pipelines.swiglu);
+                        let act_pipeline = match self.config.activation {
+                            FfnActivation::GeGlu => &self.gpu.pipelines.geglu,
+                            _ => &self.gpu.pipelines.swiglu,
+                        };
+                        pass.set_pipeline(act_pipeline);
                         pass.set_bind_group(0, &self.bg_swiglu, &[u_sw]);
                         pass.dispatch_workgroups(((b * ffn) as u32).div_ceil(64), 1, 1);
                     }
 
                     // Down projection (`hb -> dx`) + Fused Residual Add & Next Layer RMSNorm (or Output Norm!)
                     dispatch_matmul(&self.gpu, &mut pass, &mut self.arena, &layer.bg_w_down, layer.w_down_dtype, h, ffn, b)?;
+                    if let Some(bg) = &layer.bg_post_ffw_norm {
+                        let u = self.arena.push_u32x4(h as u32, b as u32, eps_bits, 0);
+                        pass.set_pipeline(&self.gpu.pipelines.rms_norm_inplace);
+                        pass.set_bind_group(0, bg, &[u]);
+                        pass.dispatch_workgroups(b as u32, 1, 1);
+                    }
                     if let Some(bg_next) = &layer.bg_res_next_attn_norm {
                         let u_rn = self.arena.push_u32x4(h as u32, b as u32, eps_bits, 0);
                         pass.set_pipeline(&self.gpu.pipelines.residual_rms_norm);
                         pass.set_bind_group(0, bg_next, &[u_rn]);
                         pass.dispatch_workgroups(b as u32, 1, 1);
-                    } else if b == 1 && is_last_chunk && compute_last_logits {
-                        // Single-pass decode fast path: fuse final residual + output_norm + lm_head!
+                    } else if b == 1 && is_last_chunk && (compute_last_logits || hidden_only) {
+                        // Single-pass decode fast path: fuse final residual + output_norm (+ lm_head).
                         let u_ro = self.arena.push_u32x4(h as u32, 1, eps_bits, 0);
                         pass.set_pipeline(&self.gpu.pipelines.residual_rms_norm);
                         pass.set_bind_group(0, &self.bg_res_out_norm, &[u_ro]);
                         pass.dispatch_workgroups(1, 1, 1);
 
-                        dispatch_matmul(
-                            &self.gpu,
-                            &mut pass,
-                            &mut self.arena,
-                            &self.bg_lm_head,
-                            self.output_dtype,
-                            self.config.vocab_size,
-                            h,
-                            1,
-                        )?;
+                        if !hidden_only {
+                            dispatch_matmul(
+                                &self.gpu,
+                                &mut pass,
+                                &mut self.arena,
+                                &self.bg_lm_head,
+                                self.output_dtype,
+                                self.config.vocab_size,
+                                h,
+                                1,
+                            )?;
+                        }
                     } else {
                         let u_res2 = self.arena.push_u32x4((b * h) as u32, 0, 0, 0);
                         pass.set_pipeline(&self.gpu.pipelines.residual_add);
@@ -948,8 +1100,8 @@ impl<'a> WgpuLlamaQwenModel<'a> {
                 }
             }
 
-            // 3. Final RMSNorm & LM Head for multi-token prefill (`b > 1`), then copy logits to staging
-            if is_last_chunk && compute_last_logits {
+            // 3. Final RMSNorm (+ LM Head for multi-token prefill), then copy to staging
+            if is_last_chunk && (compute_last_logits || hidden_only) {
                 if b > 1 {
                     enc.copy_buffer_to_buffer(
                         &self.x_buf,
@@ -965,33 +1117,49 @@ impl<'a> WgpuLlamaQwenModel<'a> {
                         pass.set_bind_group(0, &self.bg_out_norm, &[u_on]);
                         pass.dispatch_workgroups(1, 1, 1);
 
-                        dispatch_matmul(
-                            &self.gpu,
-                            &mut pass,
-                            &mut self.arena,
-                            &self.bg_lm_head,
-                            self.output_dtype,
-                            self.config.vocab_size,
-                            h,
-                            1,
-                        )?;
+                        if !hidden_only {
+                            dispatch_matmul(
+                                &self.gpu,
+                                &mut pass,
+                                &mut self.arena,
+                                &self.bg_lm_head,
+                                self.output_dtype,
+                                self.config.vocab_size,
+                                h,
+                                1,
+                            )?;
+                        }
                     }
                 }
-                enc.copy_buffer_to_buffer(
-                    &self.logits_buf,
-                    0,
-                    &self.logits_staging,
-                    0,
-                    (self.config.vocab_size * 4) as u64,
-                );
+                if hidden_only {
+                    enc.copy_buffer_to_buffer(
+                        &self.xb_buf,
+                        0,
+                        &self.hidden_staging,
+                        0,
+                        (h * 4) as u64,
+                    );
+                } else {
+                    enc.copy_buffer_to_buffer(
+                        &self.logits_buf,
+                        0,
+                        &self.logits_staging,
+                        0,
+                        (self.config.vocab_size * 4) as u64,
+                    );
+                }
             }
 
             // 4. Flush all uniforms in ONE DMA call & submit the ENTIRE graph in ONE GPU submit!
             self.arena.flush(&self.gpu.queue);
             self.gpu.queue.submit(Some(enc.finish()));
 
-            if is_last_chunk && compute_last_logits {
+            if is_last_chunk && hidden_only {
+                self.gpu
+                    .read_staging_f32(&self.hidden_staging, &mut self.hidden_cpu[..h])?;
+            } else if is_last_chunk && compute_last_logits {
                 self.gpu.read_staging_f32(&self.logits_staging, &mut self.logits_cpu[..vocab])?;
+                apply_final_softcap(&mut self.logits_cpu[..vocab], self.config.final_logit_softcap);
             } else {
                 let _ = self.gpu.device.poll(wgpu::PollType::Wait {
                     submission_index: None,
@@ -1002,7 +1170,20 @@ impl<'a> WgpuLlamaQwenModel<'a> {
             offset += b;
         }
 
-        Ok(&self.logits_cpu[..vocab])
+        if hidden_only {
+            Ok(&self.hidden_cpu)
+        } else {
+            Ok(&self.logits_cpu[..vocab])
+        }
+    }
+}
+
+/// Gemma-2/3 final logit soft-capping (`softcap * tanh(x / softcap)`); no-op when 0.
+fn apply_final_softcap(logits: &mut [f32], softcap: f32) {
+    if softcap > 0.0 {
+        for v in logits.iter_mut() {
+            *v = softcap * (*v / softcap).tanh();
+        }
     }
 }
 
@@ -1216,6 +1397,92 @@ mod tests {
         let c4 = cpu4.forward_batch(&cpu, &p2, 0, true).unwrap().to_vec();
         let g4 = gpu4.forward_batch(&p2, 0, true).unwrap().to_vec();
         assert!(cos_sim(&c4, &g4) > 0.995, "Q4_0 Phi-3 GPU cos_sim={}", cos_sim(&c4, &g4));
+    }
+
+    #[test]
+    fn test_wgpu_gemma2_and_gemma3_parity_vs_cpu() {
+        let Ok(gpu) = GpuContext::new() else {
+            return;
+        };
+        let gpu = Arc::new(gpu);
+        let cpu = CpuBackend::new(Some(2));
+
+        let h = 64usize;
+        let ffn = 128usize;
+        let heads = 4usize;
+        let kv_heads = 2usize;
+        let head_dim = h / heads;
+        let q_dim = heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
+        let vocab = 128usize;
+        let make_f32 = |rows: usize, cols: usize, salt: usize| -> Vec<f32> {
+            (0..rows * cols)
+                .map(|i| (((i + salt) % 17) as f32 - 8.0) * 0.03)
+                .collect()
+        };
+
+        for arch in ["gemma2", "gemma3"] {
+            let mut w = GgufWriter::new();
+            w.add_meta("general.architecture", GgufValue::String(arch.into()));
+            w.add_meta(&format!("{arch}.embedding_length"), GgufValue::U32(h as u32));
+            w.add_meta(&format!("{arch}.feed_forward_length"), GgufValue::U32(ffn as u32));
+            w.add_meta(&format!("{arch}.block_count"), GgufValue::U32(2));
+            w.add_meta(&format!("{arch}.attention.head_count"), GgufValue::U32(heads as u32));
+            w.add_meta(&format!("{arch}.attention.head_count_kv"), GgufValue::U32(kv_heads as u32));
+            w.add_meta(&format!("{arch}.attention.layer_norm_rms_epsilon"), GgufValue::F32(1e-6));
+            w.add_meta(&format!("{arch}.context_length"), GgufValue::U32(128));
+            w.add_meta(&format!("{arch}.attention.sliding_window"), GgufValue::U32(8));
+            w.add_meta(&format!("{arch}.attention.query_pre_attn_scalar"), GgufValue::F32(64.0));
+            w.add_meta(&format!("{arch}.attn_logit_softcapping"), GgufValue::F32(50.0));
+            w.add_meta(&format!("{arch}.final_logit_softcapping"), GgufValue::F32(30.0));
+            if arch == "gemma3" {
+                w.add_meta("gemma3.attention.sliding_window_pattern", GgufValue::U32(2));
+                w.add_meta("gemma3.rope.freq_base", GgufValue::F32(1_000_000.0));
+                w.add_meta("gemma3.rope.freq_base_swa", GgufValue::F32(10_000.0));
+            }
+            w.add_tensor_f32("token_embd.weight", vec![vocab, h], &make_f32(vocab, h, 1)).unwrap();
+            w.add_tensor_f32("output_norm.weight", vec![h], &vec![1.0; h]).unwrap();
+            for l in 0..2 {
+                w.add_tensor_f32(&format!("blk.{l}.attn_norm.weight"), vec![h], &vec![1.0; h]).unwrap();
+                w.add_tensor_f32(&format!("blk.{l}.attn_q.weight"), vec![h, h], &make_f32(h, h, l + 2)).unwrap();
+                w.add_tensor_f32(&format!("blk.{l}.attn_k.weight"), vec![kv_dim, h], &make_f32(kv_dim, h, l + 3)).unwrap();
+                w.add_tensor_f32(&format!("blk.{l}.attn_v.weight"), vec![kv_dim, h], &make_f32(kv_dim, h, l + 4)).unwrap();
+                w.add_tensor_f32(&format!("blk.{l}.attn_output.weight"), vec![h, q_dim], &make_f32(h, q_dim, l + 5)).unwrap();
+                w.add_tensor_f32(&format!("blk.{l}.ffn_norm.weight"), vec![h], &vec![1.0; h]).unwrap();
+                w.add_tensor_f32(&format!("blk.{l}.ffn_gate.weight"), vec![ffn, h], &make_f32(ffn, h, l + 6)).unwrap();
+                w.add_tensor_f32(&format!("blk.{l}.ffn_up.weight"), vec![ffn, h], &make_f32(ffn, h, l + 7)).unwrap();
+                w.add_tensor_f32(&format!("blk.{l}.ffn_down.weight"), vec![h, ffn], &make_f32(h, ffn, l + 8)).unwrap();
+                w.add_tensor_f32(
+                    &format!("blk.{l}.post_attention_norm.weight"),
+                    vec![h],
+                    &make_f32(h, 1, l + 9).iter().map(|v| 1.0 + v * 0.1).collect::<Vec<_>>(),
+                )
+                .unwrap();
+                w.add_tensor_f32(
+                    &format!("blk.{l}.post_ffw_norm.weight"),
+                    vec![h],
+                    &make_f32(h, 1, l + 11).iter().map(|v| 1.0 + v * 0.1).collect::<Vec<_>>(),
+                )
+                .unwrap();
+            }
+            let gguf = GgufFile::from_bytes(w.to_bytes()).unwrap();
+            let mut cpu_m = LlamaQwenModel::from_gguf(&gguf, Some(128)).unwrap();
+            let mut gpu_m =
+                WgpuLlamaQwenModel::from_gguf(&gguf, Arc::clone(&gpu), Some(128)).unwrap();
+
+            let prompt: Vec<u32> = (0..12u32).map(|i| (i * 7) % 100 + 1).collect();
+            let c = cpu_m.forward_batch(&cpu, &prompt, 0, true).unwrap().to_vec();
+            let g = gpu_m.forward_batch(&prompt, 0, true).unwrap().to_vec();
+            let err = c.iter().zip(&g).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(err < 5e-3, "{arch} GPU vs CPU prefill diff too large: {err}");
+            assert!(g.iter().all(|v| v.is_finite()));
+
+            // Single-token decode must stay in sync too (exercises the fused decode path).
+            let c2 = cpu_m.forward_token(&cpu, 42, prompt.len(), true).unwrap().to_vec();
+            let g2 = gpu_m.forward_token(42, prompt.len(), true).unwrap().to_vec();
+            let err2 = c2.iter().zip(&g2).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(err2 < 5e-3, "{arch} GPU vs CPU decode diff too large: {err2}");
+        }
     }
 
     #[test]

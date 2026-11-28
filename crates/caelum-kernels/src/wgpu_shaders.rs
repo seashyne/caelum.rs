@@ -1475,6 +1475,10 @@ struct Params {
     layer_kv_u32_offset: u32,
     inv_sqrt_hd: f32,
     sliding_window: u32,
+    attn_softcap: f32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
 }
 
 @group(0) @binding(0) var<storage, read> Q: array<f32>;
@@ -1534,6 +1538,10 @@ fn main(
                 dot_v += q_sh[d2 * 2u] * kp.x + q_sh[d2 * 2u + 1u] * kp.y;
             }
             sc = dot_v * P.inv_sqrt_hd;
+            // Gemma-2 attention logit soft-cap: `softcap * tanh(score / softcap)`.
+            if (P.attn_softcap > 0.0) {
+                sc = P.attn_softcap * tanh(sc / P.attn_softcap);
+            }
         }
         /*REDUCE_WG64_MAX*/
 
@@ -2017,6 +2025,10 @@ struct Params {
     inv_sqrt_hd: f32,
     sliding_window: u32,
     _pad: u32,
+    attn_softcap: f32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
 }
 
 @group(0) @binding(0) var<storage, read> Q: array<f32>;
@@ -2080,6 +2092,10 @@ fn main(
                 dot_v += q_sh[d2 * 2u] * kp.x + q_sh[d2 * 2u + 1u] * kp.y;
             }
             sc = dot_v * P.inv_sqrt_hd;
+            // Gemma-2 attention logit soft-cap: `softcap * tanh(score / softcap)`.
+            if (P.attn_softcap > 0.0) {
+                sc = P.attn_softcap * tanh(sc / P.attn_softcap);
+            }
         }
         /*REDUCE_WG64_MAX*/
 

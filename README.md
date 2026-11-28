@@ -9,8 +9,21 @@ No Python. No PyTorch. No `llama.cpp`. Default CPU build has **zero external cra
 
 ---
 
-## Key Features (`v0.13.0`)
+## Key Features (`v0.14.0`)
 
+- **Prompt-Lookup Speculative Decoding (`v0.14.0`, default on):**
+  - N-gram drafts from the prompt/history (`spec.rs`), verified in a **single batched forward pass** with penalty-aware greedy acceptance, so the output is **byte-identical** to `--no-spec`.
+  - **2.74× decode speedup** on copy-heavy prompts (`Qwen2.5-7B` `Q4_K_M` CPU: **`6.9 → 19.1 tok/s`**, **97.0% acceptance**), automatic draft budgeting so `--max-tokens` is never overshot, `--no-spec` to opt out.
+- **Fuller OpenAI API Surface (`v0.14.0`):**
+  - Sampler parity: `min_p`, `frequency_penalty`, `presence_penalty`, repetition window (`repeat_last_n`), `logit_bias`, `seed` — on the CLI (`--min-p`, `--repeat-penalty`, `--seed`) and on every `/v1/*` endpoint.
+  - Correct `finish_reason` (`stop` / `length` / `tool_calls`) plus `usage` (`prompt_tokens_details.cached_tokens`, `prefill_tps`, `decode_tps`) in both JSON and SSE streams.
+  - `POST /v1/embeddings` — last-token-pooled, L2-normalized vectors on CPU and GPU, with an explicit `400` on GPU builds whose architecture has no embedding path.
+- **On-Disk KV Prefix Cache (`v0.14.0`, `--kv-cache-dir DIR`):**
+  - `CKV1` format with FNV-1a checksum and a model fingerprint (arch / layers / heads / head_dim / KV precision), longest-prefix match, atomic `tmp + rename` writes, and prune-to-budget (`256 MB` default).
+  - Warm start reuses the whole prompt prefix across process restarts for `run`, `chat`, and `serve` (e.g. `Disk KV cache: reusing 71 prompt tokens`), skipping prefill entirely.
+- **Gemma 2 / Gemma 3 on GPU (`v0.14.0`, `--features gpu`):**
+  - New `wgpu` path with per-layer **sliding-window attention**, **dual RoPE theta** (local / global), `query_pre_attn_scalar`, **attention logit soft-cap**, **final logit soft-cap**, **GeGLU**, post-attention / post-FFN RMSNorm, and `embed_scale = sqrt(hidden)`.
+  - Verified against the CPU path by a synthetic Gemma-2/3 parity test (`max |Δ| < 5e-3` across prefill + decode).
 - **Native Hardware Cooperative-Matrix XMX (`v0.13.0`, `--features gpu`):**
   - **Pure-Rust SPIR-V 1.5 XMX Generator (`spv_xmx.rs`):** Emits `SPV_KHR_cooperative_matrix` (`M=8, N=16, K=16`, `f16 × f16 + f32`) hardware matrix-engine compute shaders directly through `wgpu 30`'s `PASSTHROUGH_SHADERS` + `EXPERIMENTAL_COOPERATIVE_MATRIX` with **zero extra Cargo dependencies** and automatic portable WGSL fallback on non-XMX GPUs.
   - **Multi-Subgroup SLM-Tiled Quantized XMX GEMM:** Accelerates batched prefill & multi-user continuous batching for **`Q4_K`** (`0.189 ms` / **`2,838 GFLOP/s`**, **2.02× faster** than WGSL `B4`), **`Q5_K`** (`0.214 ms` / **`2,513 GFLOP/s`**, **~4.6× faster**), **`Q6_K`** (`0.193–0.208 ms` / **`2,585–2,784 GFLOP/s`**), **`F16`**, and **`F32`** across `Llama/Qwen`, `Qwen3.5`, and `Gemma 4`.
@@ -45,6 +58,7 @@ No Python. No PyTorch. No `llama.cpp`. Default CPU build has **zero external cra
 | **`Qwen2.5-7B-Instruct` (4 Users Continuous Batch, GPU)** | **`65.02 tok/s` agg.** | `~81.4 tok/s` pure decode | 4/4 active slots · `/health` avg **`1.45 ms`** |
 | **`Qwen3.5-9B` (`Q4_K_M`, Hybrid DeltaNet, GPU)** | **`36.12 tok/s`** | **`86.75 tok/s`** | **7.3× faster** than CPU |
 | **`Gemma-4-12B-it` (`Q6_K`, 262k vocab, GPU)** | **`18.59 tok/s`** | **`65.85 tok/s`** | **5.85× faster** than CPU · 100% VRAM |
+| **`Qwen2.5-7B-Instruct` (`Q4_K_M`, CPU, copy prompt)** | **`19.13 tok/s`** | — | **2.74×** vs `--no-spec` (`6.98 tok/s`) · 97.0% draft acceptance |
 
 ### Measured Memory Footprint (`/proc/<pid>/status`, `Qwen2.5-7B` 4.36 GB, 4 Slots, `ctx=2048`)
 
@@ -67,6 +81,7 @@ caelum/
 │   ├── caelum-gguf/        # Zero-copy multi-shard mmap GGUF v2/v3 parser (MADV_DONTNEED) & GGUF writer
 │   ├── caelum-tokenizer/   # Compact integer-keyed BPE & SentencePiece, Flat Byte Arena, ChatTemplate, SchemaGrammar
 │   ├── caelum-models/      # Multi-slot Llama/Qwen2/3/MoE, Qwen3.5, Gemma2/3/4, Phi3/4, StarCoder2, DeepSeek2, Celestia + wgpu GPU runners
+│   │                       # + prompt-lookup speculative decoding (`spec.rs`) & on-disk KV prefix cache (`kv_disk.rs`)
 │   └── caelum-cli/         # `caelum` CLI + Iteration-Level Continuous Batching Scheduler + Multi-Threaded HTTP/1.1 Server
 ├── web/                    # Embedded Web Chat (`/`, `/chat`) & Interactive Docs (`/docs`)
 └── scripts/
@@ -98,6 +113,18 @@ caelum serve /path/to/model.gguf --gpu --slots 4 --ctx 2048 --port 8000
 
 # Ultra-Low RAM CPU Server (4-bit Q4_0 KV cache + zero-copy mmap)
 caelum serve /path/to/model.gguf --kv-q4 --no-repack --slots 4 --ctx 2048 --port 8000
+
+# Persistent prompt KV prefix cache (warm starts skip prefill) + speculative decoding (default on)
+caelum run /path/to/model.gguf -p "<prompt>" --kv-cache-dir ~/.cache/caelum/kv --max-tokens 256
+caelum serve /path/to/model.gguf --kv-cache-dir ~/.cache/caelum/kv --port 8000
+
+# Disable prompt-lookup speculation (byte-identical output either way)
+caelum run /path/to/model.gguf -p "<prompt>" --no-spec
+
+# Embeddings (OpenAI-compatible, last-token pooled + L2 normalized)
+curl http://127.0.0.1:8000/v1/embeddings \
+  -H 'Content-Type: application/json' \
+  -d '{"input":"hello world","model":"caelum"}'
 
 # Open built-in Web Chat & Docs
 #   http://127.0.0.1:8000/       (Web Chat with live slot telemetry)

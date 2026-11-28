@@ -347,7 +347,8 @@ impl Spv {
 
     fn push_str(dst: &mut Vec<u32>, s: &str) {
         let bytes = s.as_bytes();
-        let words = (bytes.len() + 4) / 4;
+        // Must stay in sync with `inst_str`: always at least one trailing null word.
+        let words = bytes.len() / 4 + 1;
         let base = dst.len();
         dst.resize(base + words, 0);
         let out = unsafe {
@@ -357,7 +358,10 @@ impl Spv {
     }
 
     fn inst_str(dst: &mut Vec<u32>, opcode: u32, prefix: &[u32], s: &str, suffix: &[u32]) {
-        let s_words = (s.as_bytes().len() + 4) / 4;
+        // One extra word beyond the ceil(len/4) payload: the literal string must be
+        // null-terminated, so a string whose length is already word-aligned still needs
+        // a full trailing zero word.
+        let s_words = s.len() / 4 + 1;
         let wc = 1 + prefix.len() + s_words + suffix.len();
         dst.push(((wc as u32) << 16) | opcode);
         dst.extend_from_slice(prefix);

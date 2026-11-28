@@ -200,17 +200,17 @@ impl TensorBuf {
 pub fn dequantize_slice(raw: &[u8], dtype: DType, dst: &mut [f32]) -> Result<()> {
     match dtype {
         DType::F32 => {
-            for (o, chunk) in dst.iter_mut().zip(raw.chunks_exact(4)) {
+            for (o, chunk) in dst.iter_mut().zip(raw.as_chunks::<4>().0) {
                 *o = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             }
         }
         DType::F16 => {
-            for (o, chunk) in dst.iter_mut().zip(raw.chunks_exact(2)) {
+            for (o, chunk) in dst.iter_mut().zip(raw.as_chunks::<2>().0) {
                 *o = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
             }
         }
         DType::BF16 => {
-            for (o, chunk) in dst.iter_mut().zip(raw.chunks_exact(2)) {
+            for (o, chunk) in dst.iter_mut().zip(raw.as_chunks::<2>().0) {
                 *o = bf16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
             }
         }

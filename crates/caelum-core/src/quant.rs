@@ -98,7 +98,7 @@ const _: () = {
 /// Quantizes an `f32` row (multiple of 256) into `Q8_K` super-blocks for fast SIMD `Q4_K`/`Q6_K` matvec.
 pub fn quantize_row_q8_k(src: &[f32], dst: &mut [BlockQ8_K]) {
     debug_assert_eq!(src.len(), dst.len() * QK_K);
-    for (block, chunk) in dst.iter_mut().zip(src.chunks_exact(QK_K)) {
+    for (block, chunk) in dst.iter_mut().zip(src.as_chunks::<QK_K>().0) {
         let mut amax = 0.0f32;
         for &v in chunk {
             let a = v.abs();
@@ -131,7 +131,7 @@ pub fn quantize_row_q8_k(src: &[f32], dst: &mut [BlockQ8_K]) {
 /// Quantizes an `f32` row into `Q8_0` blocks (used for W4A8/W8A8 dynamic activation quantization).
 pub fn quantize_row_q8_0(src: &[f32], dst: &mut [BlockQ8_0]) {
     debug_assert_eq!(src.len(), dst.len() * QK8_0);
-    for (block, chunk) in dst.iter_mut().zip(src.chunks_exact(QK8_0)) {
+    for (block, chunk) in dst.iter_mut().zip(src.as_chunks::<QK8_0>().0) {
         let mut amax = 0.0f32;
         for &v in chunk {
             let a = v.abs();
@@ -153,7 +153,7 @@ pub fn quantize_row_q8_0(src: &[f32], dst: &mut [BlockQ8_0]) {
 /// Quantizes an `f32` row into `Q4_0` blocks (exact GGML nibble packing).
 pub fn quantize_row_q4_0(src: &[f32], dst: &mut [BlockQ4_0]) {
     debug_assert_eq!(src.len(), dst.len() * QK4_0);
-    for (block, chunk) in dst.iter_mut().zip(src.chunks_exact(QK4_0)) {
+    for (block, chunk) in dst.iter_mut().zip(src.as_chunks::<QK4_0>().0) {
         let mut amax = 0.0f32;
         let mut max_val = 0.0f32;
         for &v in chunk {
@@ -331,7 +331,7 @@ pub fn dequantize_row_q6_k(raw: &[u8], dst: &mut [f32]) {
 
             for l in 0..32 {
                 let is = l / 16;
-                let q1 = (((ql[l] & 0x0F) | (((qh[l] >> 0) & 3) << 4)) as i8) - 32;
+                let q1 = (((ql[l] & 0x0F) | ((qh[l] & 3) << 4)) as i8) - 32;
                 let q2 = (((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) as i8) - 32;
                 let q3 = (((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i8) - 32;
                 let q4 = (((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i8) - 32;

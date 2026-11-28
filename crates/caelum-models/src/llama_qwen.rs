@@ -677,6 +677,36 @@ impl<'a> LlamaQwenModel<'a> {
         self.forward_token_slot(backend, 0, token_id, pos, compute_logits)
     }
 
+    /// Returns the final post-`output_norm` hidden state of the last token on `slot`.
+    /// Used by `/v1/embeddings` (last-token pooling) without running the LM head.
+    pub fn last_hidden_state_slot(
+        &mut self,
+        backend: &dyn Backend,
+        slot: usize,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<Vec<f32>> {
+        if tokens.is_empty() {
+            return Err(caelum_core::CaelumError::Runtime(
+                "embedding input cannot be empty".into(),
+            ));
+        }
+        for (i, &tok) in tokens.iter().enumerate() {
+            self.forward_token_slot(backend, slot, tok, start_pos + i, false)?;
+        }
+        let h = self.config.hidden_size;
+        let mut out = vec![0.0f32; h];
+        apply_norm(
+            backend,
+            &self.scratch.x[..h],
+            &self.output_norm,
+            self.output_norm_bias.as_deref(),
+            self.config.rms_norm_eps,
+            &mut out,
+        );
+        Ok(out)
+    }
+
     /// Runs one autoregressive step for `token_id` at sequence position `pos` on a specific KV `slot`.
     pub fn forward_token_slot(
         &mut self,
@@ -1086,6 +1116,13 @@ impl<'a> LlamaQwenModel<'a> {
 
     /// High-throughput Batched Prefill GEMM (`PREFILL_CHUNK = 256`) on slot 0:
     /// reads each layer's repacked weight matrices ONCE across up to 256 tokens in L1 cache.
+    /// Mutable access to the per-slot KV cache (used by the on-disk prefix cache).
+    pub fn kv_cache_mut(&mut self, slot: usize) -> Result<&mut KvCache> {
+        self.caches
+            .get_mut(slot)
+            .ok_or_else(|| caelum_core::CaelumError::Runtime(format!("kv slot {slot} does not exist")))
+    }
+
     pub fn forward_batch(
         &mut self,
         backend: &dyn Backend,
@@ -1151,6 +1188,40 @@ impl<'a> LlamaQwenModel<'a> {
             return Ok(vec![logits.to_vec()]);
         }
         self.forward_batch_items(backend, items, true, false)
+    }
+
+    /// **Speculative verification primitive (CPU)**: forwards up to 8 draft tokens on one
+    /// slot in a single batched pass and returns one logits vector per draft position.
+    /// `verify[i]` predicts the token at `start_pos + i + 1`.
+    pub fn verify_slot(
+        &mut self,
+        backend: &dyn Backend,
+        slot: usize,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        if tokens.len() > 8 {
+            return Err(caelum_core::CaelumError::Runtime(
+                "speculative verify supports at most 8 draft tokens".into(),
+            ));
+        }
+        if start_pos + tokens.len() > self.config.max_seq_len {
+            return Err(caelum_core::CaelumError::Runtime(format!(
+                "speculative verify exceeds max context ({} + {} > {})",
+                start_pos,
+                tokens.len(),
+                self.config.max_seq_len
+            )));
+        }
+        let items: Vec<(usize, u32, usize)> = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, &tok)| (slot, tok, start_pos + i))
+            .collect();
+        self.forward_batch_items(backend, &items, true, false)
     }
 
     fn forward_batch_items(
@@ -1748,7 +1819,7 @@ impl<'a> LlamaQwenModel<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CaelumModel, SamplerConfig};
+    use crate::{CaelumModel, KvDiskCache, SamplerConfig};
     use caelum_core::{quantize_row_q4_0, BlockQ4_0};
     use caelum_gguf::{GgufValue, GgufWriter};
     use caelum_kernels::CpuBackend;
@@ -1783,8 +1854,7 @@ mod tests {
         (tokens, token_types)
     }
 
-    #[test]
-    fn test_qwen2_gguf_gqa_bias_tied_embeddings_q4_0() {
+    fn tiny_qwen2_gguf() -> (GgufFile, usize) {
         let h = 64usize;
         let ffn = 128usize;
         let heads = 4usize;
@@ -1829,6 +1899,12 @@ mod tests {
         }
 
         let gguf = GgufFile::from_bytes(w.to_bytes()).unwrap();
+        (gguf, vocab)
+    }
+
+    #[test]
+    fn test_qwen2_gguf_gqa_bias_tied_embeddings_q4_0() {
+        let (gguf, vocab) = tiny_qwen2_gguf();
         let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
         let mut model = CaelumModel::from_gguf(&gguf, Some(64)).unwrap();
         let backend = CpuBackend::new(Some(2));
@@ -1893,6 +1969,108 @@ mod tests {
 
         let m_q8 = LlamaQwenModel::from_gguf_with_kv(&gguf, Some(64), KvPrecision::Q8_0).unwrap();
         assert!(m_q8.kv_cache_bytes() <= m_seq.kv_cache_bytes());
+
+        // Last-token embedding (used by /v1/embeddings) must be finite and non-trivial.
+        let emb = m_seq
+            .last_hidden_state_slot(&backend, 0, &[65, 66], 0)
+            .unwrap();
+        assert_eq!(emb.len(), 64);
+        assert!(emb.iter().all(|v| v.is_finite()));
+        assert!(emb.iter().any(|v| v.abs() > 1e-6));
+
+        // Speculative verify: same-slot batched logits must match sequential decode.
+        let draft = [65u32, 66, 67];
+        let mut m_ref = LlamaQwenModel::from_gguf(&gguf, Some(64)).unwrap();
+        let mut reference = Vec::new();
+        for (pos, &tok) in draft.iter().enumerate() {
+            reference.push(m_ref.forward_token(&backend, tok, pos, true).unwrap().to_vec());
+        }
+        let mut m_ver = LlamaQwenModel::from_gguf(&gguf, Some(64)).unwrap();
+        let verified = m_ver.verify_slot(&backend, 0, &draft, 0).unwrap();
+        assert_eq!(verified.len(), draft.len());
+        for (seq, batched) in reference.iter().zip(verified.iter()) {
+            for (a, b) in seq.iter().zip(batched.iter()) {
+                assert!((a - b).abs() < 1e-3, "verify mismatch: {a} vs {b}");
+            }
+        }
+
+        // Speculative greedy output must be byte-identical to the plain greedy path.
+        // The prompt repeats its opening trigram later on, so prompt-lookup can draft
+        // the three tokens that followed that earlier occurrence.
+        let repetitive = vec![65u32, 66, 67, 68, 69, 70, 65, 66, 67];
+        let plain_cfg = SamplerConfig {
+            temperature: 0.0,
+            speculative: false,
+            ..Default::default()
+        };
+        let spec_cfg = SamplerConfig {
+            temperature: 0.0,
+            speculative: true,
+            ..Default::default()
+        };
+        let mut m_plain = CaelumModel::from_gguf(&gguf, Some(64)).unwrap();
+        let mut m_spec = CaelumModel::from_gguf(&gguf, Some(64)).unwrap();
+        let (plain_text, _) = m_plain
+            .generate(&backend, &tokenizer, &repetitive, 8, &plain_cfg, false, |_, _| {})
+            .unwrap();
+        let (spec_text, spec_stats) = m_spec
+            .generate(&backend, &tokenizer, &repetitive, 8, &spec_cfg, false, |_, _| {})
+            .unwrap();
+        assert_eq!(plain_text, spec_text, "speculative output diverged");
+        assert!(spec_stats.draft_tokens > 0, "expected prompt-lookup drafts");
+
+        // A short budget must never be overshot by accepted drafts + bonus token.
+        let mut m_short = CaelumModel::from_gguf(&gguf, Some(64)).unwrap();
+        let (short_text, short_stats) = m_short
+            .generate(&backend, &tokenizer, &repetitive, 3, &spec_cfg, false, |_, _| {})
+            .unwrap();
+        let mut m_short_plain = CaelumModel::from_gguf(&gguf, Some(64)).unwrap();
+        let (short_plain, _) = m_short_plain
+            .generate(&backend, &tokenizer, &repetitive, 3, &plain_cfg, false, |_, _| {})
+            .unwrap();
+        assert_eq!(short_stats.generated_tokens, 3);
+        assert_eq!(short_text, short_plain);
+    }
+
+    #[test]
+    fn test_kv_disk_prefix_roundtrip_matches_prefill() {
+        let (gguf, _) = tiny_qwen2_gguf();
+        let backend = CpuBackend::new(Some(2));
+        let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
+        let prompt: Vec<u32> = (0..80).map(|i| 65 + (i % 5) as u32).collect();
+        let greedy = SamplerConfig {
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let dir = std::env::temp_dir().join(format!("caelum-kvdisk-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let disk = KvDiskCache::new(&dir, "qwen2");
+
+        // Reference: one plain prefill from an empty cache.
+        let mut plain = CaelumModel::from_gguf_with_kv(&gguf, Some(128), crate::KvPrecision::F32).unwrap();
+        let (expected, plain_stats) = plain
+            .generate(&backend, &tokenizer, &prompt, 5, &greedy, false, |_, _| {})
+            .unwrap();
+        assert_eq!(plain_stats.cached_prompt_tokens, 0);
+
+        // Save the prefix from a run that already filled the KV cache.
+        let mut saver = CaelumModel::from_gguf_with_kv(&gguf, Some(128), crate::KvPrecision::F32).unwrap();
+        saver
+            .generate(&backend, &tokenizer, &prompt, 1, &greedy, false, |_, _| {})
+            .unwrap();
+        let path = saver.kv_disk_save(&disk, &prompt, 0).unwrap();
+        assert!(path.exists());
+
+        // A fresh model must reuse the prefix and produce identical output.
+        let mut reused = CaelumModel::from_gguf_with_kv(&gguf, Some(128), crate::KvPrecision::F32).unwrap();
+        let loaded = reused.kv_disk_load_for_generate(&disk, &prompt).unwrap();
+        assert_eq!(loaded, prompt.len());
+        let (text, stats) = reused
+            .generate(&backend, &tokenizer, &prompt, 5, &greedy, false, |_, _| {})
+            .unwrap();
+        assert_eq!(stats.cached_prompt_tokens, prompt.len() - 1);
+        assert_eq!(text, expected, "disk-cached prefill diverged from full prefill");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

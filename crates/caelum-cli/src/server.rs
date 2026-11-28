@@ -10,7 +10,7 @@
 use crate::json::JsonValue;
 use crate::lenout::build_lenout_system_prompt;
 use crate::scheduler::{
-    run_scheduler_loop, GrammarKind, SchedulerMetrics, SchedulerRequest, StreamItem,
+    run_scheduler_loop, EmbedRequest, GrammarKind, SchedulerMetrics, SchedulerRequest, StreamItem,
 };
 use crate::tools::{
     extract_tool_calls, inject_tools_into_messages, parse_openai_messages, parse_tools_and_choice,
@@ -21,7 +21,9 @@ use caelum_gguf::GgufFile;
 use caelum_kernels::{Backend, CpuBackend};
 #[cfg(feature = "gpu")]
 use caelum_kernels::GpuContext;
-use caelum_models::{CaelumModel, GenerationStats, KvPrecision, SamplerConfig};
+use caelum_models::{
+    gpu_supported_arch, CaelumModel, GenerationStats, KvDiskCache, KvPrecision, SamplerConfig,
+};
 use caelum_tokenizer::{ChatMessage, ChatRole, ChatTemplate, Tokenizer};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -41,6 +43,8 @@ struct ServerState {
     num_threads: usize,
     metrics: Arc<SchedulerMetrics>,
     sched_tx: mpsc::Sender<SchedulerRequest>,
+    embed_tx: mpsc::Sender<EmbedRequest>,
+    default_sampler: SamplerConfig,
 }
 
 /// Default concurrent slot count based on model architecture.
@@ -73,6 +77,8 @@ pub fn run_server(
     enable_repack: bool,
     use_gpu: bool,
     requested_slots: Option<usize>,
+    default_sampler: SamplerConfig,
+    kv_cache_dir: Option<String>,
 ) -> Result<()> {
     let backend = CpuBackend::new(threads);
     println!("[Caelum Server] Loading GGUF via zero-copy mmap: {model_path}");
@@ -100,6 +106,16 @@ pub fn run_server(
     // Free bulky vocab/merges arrays from GGUF metadata now that Tokenizer is built (~25–60 MB saved!)
     gguf.release_tokenizer_metadata();
 
+    // Gracefully fall back to CPU when the requested architecture has no GPU runner yet.
+    let use_gpu = if use_gpu && !gpu_supported_arch(&arch) {
+        eprintln!(
+            "[Caelum Server] GPU runner does not support '{arch}' yet; falling back to CPU SIMD."
+        );
+        false
+    } else {
+        use_gpu
+    };
+
     let (mut model, hw_label) = if use_gpu {
         #[cfg(feature = "gpu")]
         {
@@ -123,6 +139,20 @@ pub fn run_server(
         }
         let label = format!("{} ({} threads)", backend.caps(), backend.num_threads());
         (m, label)
+    };
+
+    let kv_disk = match kv_cache_dir {
+        Some(dir) if model.supports_kv_disk() && !use_gpu => {
+            println!("[Caelum Server] Disk KV prefix cache: {dir}");
+            Some(KvDiskCache::new(dir, arch.clone()))
+        }
+        Some(_) => {
+            eprintln!(
+                "[Caelum Server] Disk KV cache is only supported for CPU Llama/Qwen models; ignoring --kv-cache-dir."
+            );
+            None
+        }
+        None => None,
     };
 
     let active_slots = model.num_slots();
@@ -157,11 +187,13 @@ pub fn run_server(
     println!("    GET  /v1/models");
     println!("    POST /v1/chat/completions  (multi-user SSE, tools/function calling, json_object, prefix-cache)");
     println!("    POST /v1/completions       (IDE FIM tab autocomplete: Qwen/DeepSeek/StarCoder2, SSE/JSON)");
+    println!("    POST /v1/embeddings        (last-token pooled embeddings, L2-normalized)");
     println!("    POST /v1/celestia/propose  (Lenout strict SchemaGrammar + prefix-cache)");
     println!("============================================================");
 
     let metrics = Arc::new(SchedulerMetrics::new(active_slots));
     let (sched_tx, sched_rx) = mpsc::channel::<SchedulerRequest>();
+    let (embed_tx, embed_rx) = mpsc::channel::<EmbedRequest>();
 
     let state = Arc::new(ServerState {
         tokenizer,
@@ -174,6 +206,8 @@ pub fn run_server(
         num_threads: backend.num_threads(),
         metrics: Arc::clone(&metrics),
         sched_tx,
+        embed_tx,
+        default_sampler,
     });
 
     // Spawn non-blocking multi-threaded HTTP acceptor; main thread owns `gguf` + `model`
@@ -197,7 +231,15 @@ pub fn run_server(
         }
     });
 
-    run_scheduler_loop(&mut model, &backend, &state.tokenizer, sched_rx, metrics);
+    run_scheduler_loop(
+        &mut model,
+        &backend,
+        &state.tokenizer,
+        sched_rx,
+        embed_rx,
+        kv_disk.as_ref(),
+        metrics,
+    );
     Ok(())
 }
 
@@ -359,16 +401,6 @@ fn handle_connection(stream: &mut TcpStream, state: &ServerState) -> Result<()> 
                 .or_else(|| req.get("max_tokens"))
                 .and_then(JsonValue::as_usize)
                 .unwrap_or(512);
-            let temp = req
-                .get("temperature")
-                .and_then(JsonValue::as_f64)
-                .map(|v| v as f32)
-                .unwrap_or(if tools_active { 0.2 } else { 0.7 });
-            let top_p = req
-                .get("top_p")
-                .and_then(JsonValue::as_f64)
-                .map(|v| v as f32)
-                .unwrap_or(0.9);
             let is_stream = req
                 .get("stream")
                 .and_then(JsonValue::as_bool)
@@ -381,13 +413,14 @@ fn handle_connection(stream: &mut TcpStream, state: &ServerState) -> Result<()> 
                 .map(|t| t == "json_object" || t == "json_schema")
                 .unwrap_or(false);
 
+            let mut sampler_base = state.default_sampler.clone();
+            if tools_active && req.get("temperature").is_none() {
+                sampler_base.temperature = 0.2;
+            }
+            let sampler_cfg = parse_sampler_params(&req, &sampler_base);
+
             let formatted = template.format(&messages, true);
             let prompt_tokens = tokenizer.encode(&formatted, tokenizer.add_bos);
-            let sampler_cfg = SamplerConfig {
-                temperature: temp,
-                top_p,
-                ..Default::default()
-            };
             let grammar = if json_mode && !tools_active {
                 GrammarKind::Json
             } else {
@@ -504,7 +537,14 @@ fn handle_connection(stream: &mut TcpStream, state: &ServerState) -> Result<()> 
                 }
 
                 if !write_err {
-                    let finish_reason = if has_tool_calls { "tool_calls" } else { "stop" };
+                    let finish_reason = if has_tool_calls {
+                        "tool_calls"
+                    } else {
+                        final_stats
+                            .as_ref()
+                            .map(|s| s.finish_reason.as_str())
+                            .unwrap_or("stop")
+                    };
                     let (pt, gt, ct) = final_stats
                         .map(|s| (s.prompt_tokens, s.generated_tokens, s.cached_prompt_tokens))
                         .unwrap_or((0, 0, 0));
@@ -562,7 +602,7 @@ fn handle_connection(stream: &mut TcpStream, state: &ServerState) -> Result<()> 
                 let text = content_opt.unwrap_or_default();
                 (
                     format!(r#"{{"role":"assistant","content":"{}"}}"#, escape_json(&text)),
-                    "stop",
+                    stats.finish_reason.as_str(),
                 )
             };
 
@@ -604,16 +644,6 @@ fn handle_connection(stream: &mut TcpStream, state: &ServerState) -> Result<()> 
                 .get("max_tokens")
                 .and_then(JsonValue::as_usize)
                 .unwrap_or(128);
-            let temp = req
-                .get("temperature")
-                .and_then(JsonValue::as_f64)
-                .map(|v| v as f32)
-                .unwrap_or(0.2);
-            let top_p = req
-                .get("top_p")
-                .and_then(JsonValue::as_f64)
-                .map(|v| v as f32)
-                .unwrap_or(0.95);
             let is_stream = req
                 .get("stream")
                 .and_then(JsonValue::as_bool)
@@ -636,11 +666,10 @@ fn handle_connection(stream: &mut TcpStream, state: &ServerState) -> Result<()> 
             };
 
             let prompt_tokens = tokenizer.encode(&effective_prompt, tokenizer.add_bos);
-            let sampler_cfg = SamplerConfig {
-                temperature: temp,
-                top_p,
-                ..Default::default()
-            };
+            let mut sampler_base = state.default_sampler.clone();
+            sampler_base.temperature = 0.2;
+            sampler_base.top_p = 0.95;
+            let sampler_cfg = parse_sampler_params(&req, &sampler_base);
 
             if is_stream {
                 let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
@@ -657,6 +686,7 @@ fn handle_connection(stream: &mut TcpStream, state: &ServerState) -> Result<()> 
                     GrammarKind::None,
                     stop_seqs,
                 )?;
+                let mut final_stats: Option<GenerationStats> = None;
 
                 for item in rx {
                     match item {
@@ -676,7 +706,10 @@ fn handle_connection(stream: &mut TcpStream, state: &ServerState) -> Result<()> 
                                 return Ok(());
                             }
                         }
-                        StreamItem::Done { .. } => break,
+                        StreamItem::Done { stats, .. } => {
+                            final_stats = Some(stats);
+                            break;
+                        }
                         StreamItem::Error(msg) => {
                             let err_chunk = format!(
                                 "data: {{\"error\":{{\"message\":\"{}\"}}}}\n\ndata: [DONE]\n\n",
@@ -689,11 +722,23 @@ fn handle_connection(stream: &mut TcpStream, state: &ServerState) -> Result<()> 
                     }
                 }
 
+                let finish_reason = final_stats
+                    .as_ref()
+                    .map(|s| s.finish_reason.as_str())
+                    .unwrap_or("stop");
+                let (pt, gt, ct) = final_stats
+                    .map(|s| (s.prompt_tokens, s.generated_tokens, s.cached_prompt_tokens))
+                    .unwrap_or((0, 0, 0));
                 let final_chunk = format!(
-                    "data: {{\"id\":\"{}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"text\":\"\",\"index\":0,\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n",
+                    "data: {{\"id\":\"{}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"text\":\"\",\"index\":0,\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}}}\n\ndata: [DONE]\n\n",
                     cmpl_id,
                     created,
-                    escape_json(model_id)
+                    escape_json(model_id),
+                    finish_reason,
+                    pt,
+                    gt,
+                    pt + gt,
+                    ct
                 );
                 let _ = stream.write_all(final_chunk.as_bytes());
                 let _ = stream.flush();
@@ -719,11 +764,12 @@ fn handle_connection(stream: &mut TcpStream, state: &ServerState) -> Result<()> 
             };
             let now = unix_ts();
             let resp = format!(
-                r#"{{"id":"cmpl-caelum-{}","object":"text_completion","created":{},"model":"{}","choices":[{{"text":"{}","index":0,"finish_reason":"stop"}}],"usage":{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{},"prompt_tokens_details":{{"cached_tokens":{}}},"prefill_tps":{:.2},"decode_tps":{:.2}}}}}"#,
+                r#"{{"id":"cmpl-caelum-{}","object":"text_completion","created":{},"model":"{}","choices":[{{"text":"{}","index":0,"finish_reason":"{}"}}],"usage":{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{},"prompt_tokens_details":{{"cached_tokens":{}}},"prefill_tps":{:.2},"decode_tps":{:.2}}}}}"#,
                 now,
                 now,
                 escape_json(model_id),
                 escape_json(&output),
+                stats.finish_reason.as_str(),
                 stats.prompt_tokens,
                 stats.generated_tokens,
                 stats.prompt_tokens + stats.generated_tokens,
@@ -773,15 +819,15 @@ fn handle_connection(stream: &mut TcpStream, state: &ServerState) -> Result<()> 
             ];
             let formatted = template.format(&messages, true);
             let prompt_tokens = tokenizer.encode(&formatted, tokenizer.add_bos);
+            let mut sampler_base = state.default_sampler.clone();
+            sampler_base.temperature = 0.2;
+            let sampler_cfg = parse_sampler_params(&req, &sampler_base);
 
             let (output, stats) = match submit_and_collect(
                 state,
                 prompt_tokens,
                 max_tokens,
-                SamplerConfig {
-                    temperature: 0.2,
-                    ..Default::default()
-                },
+                sampler_cfg,
                 GrammarKind::LenoutSchema(mode),
                 Vec::new(),
             ) {
@@ -812,6 +858,96 @@ fn handle_connection(stream: &mut TcpStream, state: &ServerState) -> Result<()> 
             };
             write_response(stream, "200 OK", &resp)
         }
+        ("POST", "/v1/embeddings") => {
+            let req = match JsonValue::parse(&body_str) {
+                Ok(v) => v,
+                Err(e) => {
+                    return write_response(
+                        stream,
+                        "400 Bad Request",
+                        &format!(r#"{{"error":{{"message":"invalid JSON: {}"}}}}"#, escape_json(&e)),
+                    );
+                }
+            };
+
+            let inputs: Vec<String> = match req.get("input") {
+                Some(JsonValue::Str(s)) => vec![s.clone()],
+                Some(JsonValue::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if inputs.is_empty() {
+                return write_response(
+                    stream,
+                    "400 Bad Request",
+                    r#"{"error":{"message":"input must be a non-empty string or array of strings"}}"#,
+                );
+            }
+
+            let mut data = Vec::with_capacity(inputs.len());
+            let mut total_tokens = 0usize;
+            for (index, text) in inputs.iter().enumerate() {
+                let tokens = state.tokenizer.encode(text, state.tokenizer.add_bos);
+                total_tokens += tokens.len();
+                let (tx, rx) = mpsc::channel();
+                if state
+                    .embed_tx
+                    .send(EmbedRequest { tokens, tx })
+                    .is_err()
+                {
+                    return write_response(
+                        stream,
+                        "503 Service Unavailable",
+                        r#"{"error":{"message":"embedding scheduler is unavailable"}}"#,
+                    );
+                }
+                let mut embedding = match rx.recv() {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(e)) => {
+                        return write_response(
+                            stream,
+                            "503 Service Unavailable",
+                            &format!(
+                                r#"{{"error":{{"message":"{}"}}}}"#,
+                                escape_json(&e.to_string())
+                            ),
+                        );
+                    }
+                    Err(_) => {
+                        return write_response(
+                            stream,
+                            "503 Service Unavailable",
+                            r#"{"error":{"message":"embedding scheduler stopped"}}"#,
+                        );
+                    }
+                };
+
+                // L2 normalize for cosine-similarity consumers.
+                let norm = embedding.iter().map(|v| v * v).sum::<f32>().sqrt();
+                if norm > 0.0 {
+                    for v in &mut embedding {
+                        *v /= norm;
+                    }
+                }
+                let values: Vec<String> = embedding.iter().map(|v| v.to_string()).collect();
+                data.push(format!(
+                    r#"{{"object":"embedding","index":{},"embedding":[{}]}}"#,
+                    index,
+                    values.join(",")
+                ));
+            }
+
+            let resp = format!(
+                r#"{{"object":"list","data":[{}],"model":"{}","usage":{{"prompt_tokens":{},"total_tokens":{}}}}}"#,
+                data.join(","),
+                escape_json(model_id),
+                total_tokens,
+                total_tokens
+            );
+            write_response(stream, "200 OK", &resp)
+        }
         _ => write_response(stream, "404 Not Found", r#"{"error":"route not found"}"#),
     }
 }
@@ -826,6 +962,52 @@ fn parse_stop_sequences(req: &JsonValue) -> Vec<String> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// Applies OpenAI-style sampler overrides from a request body onto a base config.
+/// Malformed values are ignored instead of returning HTTP 400.
+fn parse_sampler_params(req: &JsonValue, base: &SamplerConfig) -> SamplerConfig {
+    let mut cfg = base.clone();
+
+    if let Some(v) = req.get("temperature").and_then(JsonValue::as_f64) {
+        cfg.temperature = v as f32;
+    }
+    if let Some(v) = req.get("top_p").and_then(JsonValue::as_f64) {
+        cfg.top_p = (v as f32).clamp(0.0, 1.0);
+    }
+    if let Some(v) = req.get("top_k").and_then(JsonValue::as_usize) {
+        cfg.top_k = v;
+    }
+    if let Some(v) = req.get("min_p").and_then(JsonValue::as_f64) {
+        cfg.min_p = (v as f32).clamp(0.0, 1.0);
+    }
+    if let Some(v) = req.get("seed").and_then(JsonValue::as_f64) {
+        if v.is_finite() && v >= 0.0 {
+            cfg.seed = v as u64;
+        }
+    }
+    if let Some(v) = req.get("repetition_penalty").and_then(JsonValue::as_f64) {
+        if v > 0.0 {
+            cfg.repetition_penalty = v as f32;
+        }
+    }
+    if let Some(v) = req.get("frequency_penalty").and_then(JsonValue::as_f64) {
+        cfg.frequency_penalty = v as f32;
+    }
+    if let Some(v) = req.get("presence_penalty").and_then(JsonValue::as_f64) {
+        cfg.presence_penalty = v as f32;
+    }
+    if let Some(JsonValue::Object(map)) = req.get("logit_bias") {
+        let mut bias = Vec::with_capacity(map.len());
+        for (key, value) in map {
+            if let (Ok(token_id), Some(b)) = (key.parse::<u32>(), value.as_f64()) {
+                bias.push((token_id, b as f32));
+            }
+        }
+        cfg.logit_bias = bias;
+    }
+
+    cfg
 }
 
 fn write_response(stream: &mut TcpStream, status: &str, body: &str) -> Result<()> {
@@ -879,4 +1061,42 @@ fn escape_json(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_sampler_params_overrides() {
+        let base = SamplerConfig::default();
+        let req = JsonValue::parse(
+            r#"{"temperature":0.1,"top_k":1,"seed":7,"repetition_penalty":1.3,"frequency_penalty":0.2,"presence_penalty":0.1,"min_p":0.05,"logit_bias":{"42":-5.0,"bad":1.0}}"#,
+        )
+        .unwrap();
+        let cfg = parse_sampler_params(&req, &base);
+        assert!((cfg.temperature - 0.1).abs() < 1e-6);
+        assert_eq!(cfg.top_k, 1);
+        assert_eq!(cfg.seed, 7);
+        assert!((cfg.repetition_penalty - 1.3).abs() < 1e-6);
+        assert!((cfg.frequency_penalty - 0.2).abs() < 1e-6);
+        assert!((cfg.presence_penalty - 0.1).abs() < 1e-6);
+        assert!((cfg.min_p - 0.05).abs() < 1e-6);
+        assert_eq!(cfg.logit_bias, vec![(42, -5.0)]);
+    }
+
+    #[test]
+    fn test_parse_sampler_params_ignores_bad_types() {
+        let base = SamplerConfig::default();
+        let req = JsonValue::parse(
+            r#"{"temperature":"hot","top_k":-1,"seed":-4,"min_p":2.0,"logit_bias":"nope"}"#,
+        )
+        .unwrap();
+        let cfg = parse_sampler_params(&req, &base);
+        assert_eq!(cfg.temperature, base.temperature);
+        assert_eq!(cfg.top_k, base.top_k);
+        assert_eq!(cfg.seed, base.seed);
+        assert_eq!(cfg.min_p, 1.0);
+        assert!(cfg.logit_bias.is_empty());
+    }
 }

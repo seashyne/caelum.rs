@@ -1,5 +1,11 @@
 //! Caelum CLI: Pure Rust ARMv9-first LLM Inference Engine for Celestia, Astraea & Lenout.
 
+// Pre-existing style lints from the Rust 1.100 clippy set (mostly test helpers).
+#![allow(
+    clippy::manual_is_multiple_of,
+    clippy::needless_borrows_for_generic_args
+)]
+
 mod json;
 mod lenout;
 mod scheduler;
@@ -16,7 +22,8 @@ use caelum_kernels::{Backend, CpuBackend, CpuCaps};
 #[cfg(feature = "gpu")]
 use caelum_kernels::GpuContext;
 use caelum_models::{
-    write_synthetic_celestia_gguf, CaelumModel, CelestiaConfig, KvPrecision, SamplerConfig,
+    write_synthetic_celestia_gguf, CaelumModel, CelestiaConfig, KvDiskCache, KvPrecision,
+    SamplerConfig, MIN_PREFIX_TOKENS,
 };
 use caelum_tokenizer::{ChatMessage, ChatRole, ChatTemplate, SchemaGrammar, Tokenizer};
 use std::collections::BTreeMap;
@@ -70,10 +77,7 @@ fn load_model_for_cli<'a>(
         #[cfg(feature = "gpu")]
         {
             let arch = gguf.architecture().unwrap_or("llama");
-            if matches!(
-                arch,
-                "llama" | "qwen2" | "qwen3" | "qwen35" | "gemma4" | "phi3" | "mistral"
-            ) {
+            if caelum_models::gpu_supported_arch(arch) {
                 let gpu = Arc::new(GpuContext::new()?);
                 let label = format!("wgpu {}", gpu.device_summary());
                 let model = CaelumModel::from_gguf_gpu(gguf, gpu, max_ctx)?;
@@ -90,7 +94,7 @@ fn load_model_for_cli<'a>(
                 model.optimize_for_backend(backend);
             }
             let label = format!("{} | {} threads (CPU fallback)", backend.name(), backend.num_threads());
-            return Ok((model, label));
+            Ok((model, label))
         }
         #[cfg(not(feature = "gpu"))]
         {
@@ -117,9 +121,9 @@ USAGE:
   caelum info
   caelum inspect <model.gguf>
   caelum run <model.gguf> -p "<prompt>" [OPTIONS]
-  caelum chat <model.gguf> [--system "..."] [--kv-q8] [--ctx 4096] [--threads N] [--gpu]
+  caelum chat <model.gguf> [--system "..."] [--kv-q8] [--ctx 4096] [--threads N] [--gpu] [--kv-cache-dir DIR]
   caelum propose <model.gguf> --mode <mode> -p "<prompt>" [--kv-q8] [--threads N] [--max-tokens 512] [--gpu]
-  caelum serve <model.gguf> [--host 127.0.0.1] [--port 8000] [--slots 4] [--kv-q8] [--threads N] [--ctx 2048] [--gpu]
+  caelum serve <model.gguf> [--host 127.0.0.1] [--port 8000] [--slots 4] [--kv-q8] [--threads N] [--ctx 2048] [--gpu] [--kv-cache-dir DIR]
   caelum bench [--dim 2048] [--iters 200] [--threads N] [--gpu]
   caelum demo-celestia [--save <path.gguf>] [--threads N]
 
@@ -128,8 +132,14 @@ OPTIONS:
   --system <TEXT>         Optional system prompt
   --max-tokens <N>        Maximum tokens to generate (default: 256)
   --temp <FLOAT>          Sampling temperature, 0 = greedy (default: 0.7)
-  --top-k <N>             Top-K sampling cutoff (default: 40)
+  --top-k <N>             Top-K sampling cutoff (default: 40; 0 = disabled)
   --top-p <FLOAT>         Top-P nucleus sampling cutoff (default: 0.9)
+  --min-p <FLOAT>         Min-P cutoff relative to the top token (default: 0.0 = disabled)
+  --repeat-penalty <F>    Repetition penalty over the recent window (default: 1.1)
+  --seed <N>              RNG seed for reproducible sampling (default: 42)
+  --spec                  Prompt-lookup speculative decoding (default on; greedy CPU Llama/Qwen)
+  --no-spec               Disable speculative decoding
+  --kv-cache-dir <DIR>    Persist/reuse prompt KV prefixes on disk (Llama/Qwen, CPU)
   --ctx <N>               Max KV context length (default: model min 4096)
   --slots <N>             Concurrent KV slots for multi-user continuous batching (serve, default: 4)
   --kv-q8                 Use 8-bit Q8_0 quantized KV cache (3.76× less RAM; default on serve/chat)
@@ -298,6 +308,11 @@ fn cmd_run(args: &[String]) -> Result<()> {
     let mut template_override: Option<String> = None;
     let mut enable_repack = true;
     let mut use_gpu = false;
+    let mut speculative = true;
+    let mut min_p = 0.0f32;
+    let mut repeat_penalty = 1.1f32;
+    let mut seed = 42u64;
+    let mut kv_cache_dir: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -355,6 +370,30 @@ fn cmd_run(args: &[String]) -> Result<()> {
             "--no-repack" => enable_repack = false,
             "--json" => constrain_json = true,
             "--raw" => raw_mode = true,
+            "--spec" => speculative = true,
+            "--no-spec" => speculative = false,
+            "--min-p" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    min_p = v.parse().unwrap_or(0.0);
+                }
+            }
+            "--repeat-penalty" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    repeat_penalty = v.parse().unwrap_or(1.1);
+                }
+            }
+            "--seed" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    seed = v.parse().unwrap_or(42);
+                }
+            }
+            "--kv-cache-dir" => {
+                i += 1;
+                kv_cache_dir = args.get(i).cloned();
+            }
             _ => {}
         }
         i += 1;
@@ -417,8 +456,23 @@ fn cmd_run(args: &[String]) -> Result<()> {
         temperature: temp,
         top_k,
         top_p,
+        min_p,
+        repetition_penalty: repeat_penalty,
+        seed,
+        speculative,
         ..Default::default()
     };
+
+    let disk = kv_cache_dir
+        .as_deref()
+        .map(|dir| KvDiskCache::new(dir, arch.clone()));
+    if let Some(disk) = &disk {
+        match model.kv_disk_load_for_generate(disk, &prompt_tokens) {
+            Ok(0) => {}
+            Ok(n) => eprintln!("[Caelum] Disk KV cache: reusing {n} prompt tokens"),
+            Err(e) => eprintln!("[Caelum] Disk KV cache load skipped: {e}"),
+        }
+    }
 
     let (_, stats) = model.generate(
         &backend,
@@ -442,6 +496,23 @@ fn cmd_run(args: &[String]) -> Result<()> {
         stats.generated_tokens,
         stats.decode_tps()
     );
+    if stats.draft_tokens > 0 {
+        eprintln!(
+            "[Caelum Stats] Speculative: {}/{} draft tokens accepted ({:.1}%)",
+            stats.accepted_tokens,
+            stats.draft_tokens,
+            100.0 * stats.accepted_tokens as f64 / stats.draft_tokens as f64
+        );
+    }
+    if let Some(disk) = &disk {
+        if prompt_tokens.len() >= MIN_PREFIX_TOKENS
+            && stats.finish_reason != caelum_models::FinishReason::Aborted
+        {
+            if let Err(e) = model.kv_disk_save(disk, &prompt_tokens, 0) {
+                eprintln!("[Caelum] Disk KV cache save skipped: {e}");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -455,6 +526,13 @@ fn cmd_chat(args: &[String]) -> Result<()> {
     let mut system: Option<String> = None;
     let mut max_tokens = 512usize;
     let mut temp = 0.6f32;
+    let mut top_k = 40usize;
+    let mut top_p = 0.9f32;
+    let mut min_p = 0.0f32;
+    let mut repeat_penalty = 1.1f32;
+    let mut seed = 42u64;
+    let mut speculative = true;
+    let mut kv_cache_dir: Option<String> = None;
     let mut max_ctx: Option<usize> = Some(4096);
     let mut threads: Option<usize> = None;
     let mut kv_precision = KvPrecision::Q8_0; // Default Q8_0 for interactive long-context chat
@@ -498,6 +576,42 @@ fn cmd_chat(args: &[String]) -> Result<()> {
                 template_override = args.get(i).cloned();
             }
             "--no-repack" => enable_repack = false,
+            "--top-k" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|v| v.parse::<usize>().ok()) {
+                    top_k = v;
+                }
+            }
+            "--top-p" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|v| v.parse::<f32>().ok()) {
+                    top_p = v;
+                }
+            }
+            "--min-p" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|v| v.parse::<f32>().ok()) {
+                    min_p = v;
+                }
+            }
+            "--repeat-penalty" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|v| v.parse::<f32>().ok()) {
+                    repeat_penalty = v;
+                }
+            }
+            "--seed" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|v| v.parse::<u64>().ok()) {
+                    seed = v;
+                }
+            }
+            "--spec" => speculative = true,
+            "--no-spec" => speculative = false,
+            "--kv-cache-dir" => {
+                i += 1;
+                kv_cache_dir = args.get(i).cloned();
+            }
             _ => {}
         }
         i += 1;
@@ -527,7 +641,14 @@ fn cmd_chat(args: &[String]) -> Result<()> {
         model.kv_cache_bytes() as f64 / (1024.0 * 1024.0)
     );
     println!("  Commands: /reset (clear history), /quit (exit)");
+    if let Some(dir) = &kv_cache_dir {
+        println!("  Disk KV cache: {dir}");
+    }
     println!("============================================================");
+
+    let disk = kv_cache_dir
+        .as_deref()
+        .map(|dir| KvDiskCache::new(dir, arch.clone()));
 
     let mut messages = Vec::new();
     if let Some(sys) = system {
@@ -566,6 +687,14 @@ fn cmd_chat(args: &[String]) -> Result<()> {
         let formatted = template.format(&messages, true);
         let prompt_tokens = tokenizer.encode(&formatted, tokenizer.add_bos);
 
+        if let Some(disk) = &disk {
+            match model.kv_disk_load_for_generate(disk, &prompt_tokens) {
+                Ok(0) => {}
+                Ok(n) => eprintln!("[Caelum] Disk KV cache: reusing {n} prompt tokens"),
+                Err(e) => eprintln!("[Caelum] Disk KV cache load skipped: {e}"),
+            }
+        }
+
         print!("AI> ");
         let _ = io::stdout().flush();
         let (reply, stats) = model.generate(
@@ -575,6 +704,12 @@ fn cmd_chat(args: &[String]) -> Result<()> {
             max_tokens,
             &SamplerConfig {
                 temperature: temp,
+                top_k,
+                top_p,
+                min_p,
+                repetition_penalty: repeat_penalty,
+                speculative,
+                seed,
                 ..Default::default()
             },
             false,
@@ -591,6 +726,15 @@ fn cmd_chat(args: &[String]) -> Result<()> {
             stats.generated_tokens,
             stats.decode_tps()
         );
+        if let Some(disk) = &disk {
+            if prompt_tokens.len() >= MIN_PREFIX_TOKENS
+                && stats.finish_reason != caelum_models::FinishReason::Aborted
+            {
+                if let Err(e) = model.kv_disk_save(disk, &prompt_tokens, 0) {
+                    eprintln!("[Caelum] Disk KV cache save skipped: {e}");
+                }
+            }
+        }
         messages.push(ChatMessage {
             role: ChatRole::Assistant,
             content: reply,
@@ -610,6 +754,11 @@ fn cmd_propose(args: &[String]) -> Result<()> {
     let mut mode = String::from("design");
     let mut max_tokens = 512usize;
     let mut temp = 0.2f32;
+    let mut top_k = 40usize;
+    let mut top_p = 0.9f32;
+    let mut min_p = 0.0f32;
+    let mut repeat_penalty = 1.1f32;
+    let mut seed = 42u64;
     let mut threads: Option<usize> = None;
     let mut kv_precision = KvPrecision::F32;
     let mut template_override: Option<String> = None;
@@ -656,6 +805,36 @@ fn cmd_propose(args: &[String]) -> Result<()> {
                 template_override = args.get(i).cloned();
             }
             "--no-repack" => enable_repack = false,
+            "--top-k" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|v| v.parse::<usize>().ok()) {
+                    top_k = v;
+                }
+            }
+            "--top-p" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|v| v.parse::<f32>().ok()) {
+                    top_p = v;
+                }
+            }
+            "--min-p" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|v| v.parse::<f32>().ok()) {
+                    min_p = v;
+                }
+            }
+            "--repeat-penalty" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|v| v.parse::<f32>().ok()) {
+                    repeat_penalty = v;
+                }
+            }
+            "--seed" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|v| v.parse::<u64>().ok()) {
+                    seed = v;
+                }
+            }
             _ => {}
         }
         i += 1;
@@ -705,6 +884,11 @@ fn cmd_propose(args: &[String]) -> Result<()> {
         max_tokens,
         &SamplerConfig {
             temperature: temp,
+            top_k,
+            top_p,
+            min_p,
+            repetition_penalty: repeat_penalty,
+            seed,
             ..Default::default()
         },
         Some(&mut schema_grammar),
@@ -738,6 +922,8 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     let mut enable_repack = true;
     let mut use_gpu = false;
     let mut slots: Option<usize> = None;
+    let mut sampler_cfg = SamplerConfig::default();
+    let mut kv_cache_dir: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -775,6 +961,48 @@ fn cmd_serve(args: &[String]) -> Result<()> {
                 template_override = args.get(i).cloned();
             }
             "--no-repack" => enable_repack = false,
+            "--temp" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|v| v.parse::<f32>().ok()) {
+                    sampler_cfg.temperature = v;
+                }
+            }
+            "--top-p" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|v| v.parse::<f32>().ok()) {
+                    sampler_cfg.top_p = v;
+                }
+            }
+            "--top-k" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|v| v.parse::<usize>().ok()) {
+                    sampler_cfg.top_k = v;
+                }
+            }
+            "--min-p" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|v| v.parse::<f32>().ok()) {
+                    sampler_cfg.min_p = v;
+                }
+            }
+            "--repeat-penalty" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|v| v.parse::<f32>().ok()) {
+                    sampler_cfg.repetition_penalty = v;
+                }
+            }
+            "--seed" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|v| v.parse::<u64>().ok()) {
+                    sampler_cfg.seed = v;
+                }
+            }
+            "--spec" => sampler_cfg.speculative = true,
+            "--no-spec" => sampler_cfg.speculative = false,
+            "--kv-cache-dir" => {
+                i += 1;
+                kv_cache_dir = args.get(i).cloned();
+            }
             _ => {}
         }
         i += 1;
@@ -791,6 +1019,8 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         enable_repack,
         use_gpu,
         slots,
+        sampler_cfg,
+        kv_cache_dir,
     )
 }
 

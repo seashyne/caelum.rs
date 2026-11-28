@@ -79,6 +79,19 @@ impl UniformArena {
         off as u32
     }
 
+    /// Appends 12 words (48 bytes) of uniform parameters and returns its dynamic byte offset.
+    #[inline]
+    pub fn push_u32x12(&mut self, w: [u32; 12]) -> u32 {
+        let slot = self.count;
+        assert!(slot < UNIFORM_ARENA_SLOTS, "UniformArena overflow");
+        self.count += 1;
+        let off = slot * UNIFORM_STRIDE;
+        for (i, v) in w.into_iter().enumerate() {
+            self.staging[off + i * 4..off + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        off as u32
+    }
+
     /// Uploads all recorded uniform slots in a single DMA call before `queue.submit`.
     pub fn flush(&self, queue: &wgpu::Queue) {
         if self.count > 0 {
@@ -722,7 +735,7 @@ impl GpuContext {
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: &arena.buffer,
                         offset: 0,
-                        size: NonZeroU64::new(32),
+                        size: NonZeroU64::new(48),
                     }),
                 },
             ],
@@ -931,7 +944,7 @@ impl GpuContext {
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: &arena.buffer,
                         offset: 0,
-                        size: NonZeroU64::new(32),
+                        size: NonZeroU64::new(48),
                     }),
                 },
             ],
@@ -1206,7 +1219,7 @@ fn build_pipelines(device: &wgpu::Device, use_subgroups: bool, has_xmx: bool) ->
             storage_entry(1, true),
             storage_entry(2, true),
             storage_entry(3, false),
-            uniform_entry(4, 32),
+            uniform_entry(4, 48),
         ],
     });
     let bgl_gqa_slots = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1217,7 +1230,7 @@ fn build_pipelines(device: &wgpu::Device, use_subgroups: bool, has_xmx: bool) ->
             storage_entry(2, true),
             storage_entry(3, false),
             storage_entry(4, true),
-            uniform_entry(5, 32),
+            uniform_entry(5, 48),
         ],
     });
     let bgl_deinterleave_qg = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

@@ -66,7 +66,7 @@ impl DType {
     #[inline]
     pub fn byte_size_for(self, num_elements: usize) -> Result<usize> {
         let bs = self.block_size();
-        if num_elements % bs != 0 {
+        if !num_elements.is_multiple_of(bs) {
             return Err(CaelumError::ShapeMismatch {
                 expected: format!("element count divisible by block size {bs} for {self}"),
                 actual: num_elements.to_string(),

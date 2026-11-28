@@ -1,6 +1,22 @@
 //! Model implementations: Unified Llama/Qwen2.5 GGUF runner (Batched Prefill GEMM + Q8_0 KV Cache
 //! + Automatic Prefix Caching) and Native Celestia (True Compressed MLA + DeepSeekMoE).
 
+// Pre-existing style lints from the Rust 1.100 clippy set; keep model kernels stable.
+#![allow(
+    clippy::needless_range_loop,
+    clippy::unnecessary_unwrap,
+    clippy::large_enum_variant,
+    clippy::excessive_precision,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::redundant_closure,
+    clippy::needless_borrows_for_generic_args,
+    clippy::too_many_arguments,
+    clippy::manual_slice_size_calculation,
+    clippy::identity_op,
+    clippy::doc_lazy_continuation
+)]
+
 pub mod cache;
 pub mod celestia;
 pub mod deepseek2;
@@ -10,6 +26,8 @@ pub mod moe;
 pub mod qwen35;
 pub mod rope;
 pub mod sampler;
+pub mod kv_disk;
+pub mod spec;
 #[cfg(feature = "gpu")]
 pub mod wgpu_gemma4;
 #[cfg(feature = "gpu")]
@@ -22,7 +40,7 @@ use caelum_gguf::GgufFile;
 use caelum_kernels::Backend;
 #[cfg(feature = "gpu")]
 use caelum_kernels::GpuContext;
-use caelum_tokenizer::{JsonGrammar, LogitGrammar, Tokenizer};
+use caelum_tokenizer::{JsonGrammar, LogitGrammar, StreamDecoder, Tokenizer};
 #[cfg(feature = "gpu")]
 use std::sync::Arc;
 use std::time::Instant;
@@ -36,12 +54,43 @@ pub use moe::{ExpertGating, MoeConfig};
 pub use qwen35::{Qwen35Config, Qwen35Model};
 pub use rope::{RopeConfig, RopeScalingType, RopeTable};
 pub use sampler::{Sampler, SamplerConfig};
+pub use kv_disk::{KvDiskCache, DEFAULT_MAX_BYTES, MIN_PREFIX_TOKENS};
+pub use spec::PromptLookup;
 #[cfg(feature = "gpu")]
 pub use wgpu_gemma4::WgpuGemma4Model;
 #[cfg(feature = "gpu")]
 pub use wgpu_qwen35::WgpuQwen35Model;
 #[cfg(feature = "gpu")]
 pub use wgpu_runner::WgpuLlamaQwenModel;
+
+/// Architectures with a working `wgpu` GPU runner. Keep in sync with
+/// `CaelumModel::from_gguf_gpu_slots`.
+pub fn gpu_supported_arch(arch: &str) -> bool {
+    matches!(
+        arch,
+        "llama" | "qwen2" | "qwen3" | "phi3" | "mistral" | "gemma2" | "gemma3" | "gemma4"
+            | "qwen35"
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishReason {
+    Stop,
+    Length,
+    ToolCalls,
+    Aborted,
+}
+
+impl FinishReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FinishReason::Stop => "stop",
+            FinishReason::Length => "length",
+            FinishReason::ToolCalls => "tool_calls",
+            FinishReason::Aborted => "aborted",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct GenerationStats {
@@ -52,6 +101,11 @@ pub struct GenerationStats {
     pub prefill_secs: f64,
     pub decode_secs: f64,
     pub kv_cache_bytes: usize,
+    pub finish_reason: FinishReason,
+    /// Tokens proposed by prompt-lookup speculation (0 when speculation is off).
+    pub draft_tokens: usize,
+    /// Draft tokens accepted by the verifier.
+    pub accepted_tokens: usize,
 }
 
 impl GenerationStats {
@@ -181,14 +235,16 @@ impl<'a> CaelumModel<'a> {
         let arch = gguf.architecture().unwrap_or("llama");
         let num_slots = num_slots.max(1);
         let inner = match arch {
-            "llama" | "qwen2" | "qwen3" | "phi3" | "mistral" => ModelInner::WgpuLlamaQwen(
-                WgpuLlamaQwenModel::from_gguf_slots(gguf, gpu, max_seq_len, num_slots)?,
-            ),
+            "llama" | "qwen2" | "qwen3" | "phi3" | "mistral" | "gemma2" | "gemma3" => {
+                ModelInner::WgpuLlamaQwen(
+                    WgpuLlamaQwenModel::from_gguf_slots(gguf, gpu, max_seq_len, num_slots)?,
+                )
+            }
             "gemma4" => ModelInner::WgpuGemma4(WgpuGemma4Model::from_gguf(gguf, gpu, max_seq_len)?),
             "qwen35" => ModelInner::WgpuQwen35(WgpuQwen35Model::from_gguf(gguf, gpu, max_seq_len)?),
             other => {
                 return Err(CaelumError::InvalidFormat(format!(
-                    "wgpu GPU runner does not yet support architecture '{other}' (supported on GPU: llama, qwen2, qwen3, qwen35, gemma4, phi3, mistral)"
+                    "wgpu GPU runner does not yet support architecture '{other}' (supported on GPU: llama, qwen2, qwen3, qwen35, gemma2, gemma3, gemma4, phi3, mistral)"
                 )))
             }
         };
@@ -483,6 +539,135 @@ impl<'a> CaelumModel<'a> {
         }
     }
 
+    /// Computes a last-token-pooled embedding on `slot` (CPU or GPU Llama/Qwen family).
+    /// The slot's KV cache is reset before and after so embeddings never leak into chat state.
+    pub fn embed(
+        &mut self,
+        backend: &dyn Backend,
+        slot: usize,
+        tokens: &[u32],
+    ) -> Result<Vec<f32>> {
+        if tokens.is_empty() {
+            return Err(CaelumError::Runtime("embedding input cannot be empty".into()));
+        }
+        let arch = self.architecture().to_string();
+        match &mut self.inner {
+            ModelInner::LlamaQwen(m) => {
+                m.reset_slot(slot);
+                let out = m.last_hidden_state_slot(backend, slot, tokens, 0);
+                m.reset_slot(slot);
+                out
+            }
+            #[cfg(feature = "gpu")]
+            ModelInner::WgpuLlamaQwen(m) => {
+                m.reset_slot(slot);
+                let out = m.forward_hidden_slot(slot, tokens, 0);
+                m.reset_slot(slot);
+                out
+            }
+            _ => Err(CaelumError::Runtime(format!(
+                "embeddings not supported for architecture '{arch}' yet"
+            ))),
+        }
+    }
+
+    /// Verifies prompt-lookup drafts on `slot` (CPU Llama/Qwen only).
+    pub fn verify_slot(
+        &mut self,
+        backend: &dyn Backend,
+        slot: usize,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        match &mut self.inner {
+            ModelInner::LlamaQwen(m) => m.verify_slot(backend, slot, tokens, start_pos),
+            _ => Err(CaelumError::Runtime(
+                "speculative decoding is only supported for CPU Llama/Qwen models".into(),
+            )),
+        }
+    }
+
+    /// Whether this model keeps a standard KV cache that can be saved to / restored from disk.
+    pub fn supports_kv_disk(&self) -> bool {
+        matches!(self.inner, ModelInner::LlamaQwen(_))
+    }
+
+    /// Saves the KV state of `tokens` from `slot` into the on-disk prefix cache.
+    /// Only CPU Llama/Qwen models keep a standard KV cache that can be restored.
+    pub fn kv_disk_save(
+        &mut self,
+        disk: &KvDiskCache,
+        tokens: &[u32],
+        slot: usize,
+    ) -> Result<std::path::PathBuf> {
+        match &mut self.inner {
+            ModelInner::LlamaQwen(m) => disk.save(m.kv_cache_mut(slot)?, tokens),
+            _ => Err(CaelumError::Runtime(
+                "disk KV cache is only supported for CPU Llama/Qwen models".into(),
+            )),
+        }
+    }
+
+    /// Loads the longest cached prefix into slot 0 and arms the in-RAM prefix cache so the
+    /// next `generate` call prefills only the remainder. Returns the prefix length.
+    pub fn kv_disk_load_for_generate(
+        &mut self,
+        disk: &KvDiskCache,
+        tokens: &[u32],
+    ) -> Result<usize> {
+        // Never throw away a longer in-RAM prefix (e.g. multi-turn chat) for a shorter file.
+        let in_ram = self
+            .cached_tokens
+            .iter()
+            .zip(tokens)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let ModelInner::LlamaQwen(m) = &mut self.inner else {
+            return Ok(0);
+        };
+        let Some((len, payload)) = disk.find(m.kv_cache_mut(0)?, tokens) else {
+            return Ok(0);
+        };
+        if len <= in_ram {
+            return Ok(0);
+        }
+        m.kv_cache_mut(0)?.import_prefix(len, &payload)?;
+        self.cached_tokens.clear();
+        self.cached_tokens.extend_from_slice(&tokens[..len]);
+        Ok(len)
+    }
+
+    /// Loads the longest cached prefix of `tokens` into `slot` and returns its length.
+    pub fn kv_disk_load(
+        &mut self,
+        disk: &KvDiskCache,
+        tokens: &[u32],
+        slot: usize,
+    ) -> Result<usize> {
+        match &mut self.inner {
+            ModelInner::LlamaQwen(m) => {
+                let cache = m.kv_cache_mut(slot)?;
+                match disk.find(cache, tokens) {
+                    Some((len, payload)) => {
+                        cache.import_prefix(len, &payload)?;
+                        Ok(len)
+                    }
+                    None => Ok(0),
+                }
+            }
+            _ => Ok(0),
+        }
+    }
+
+    /// Whether this model + sampler config can use prompt-lookup speculation.
+    pub fn spec_eligible(&self, cfg: &SamplerConfig, has_grammar: bool) -> bool {
+        cfg.speculative
+            && cfg.temperature <= 0.0
+            && !has_grammar
+            && !self.is_recurrent()
+            && matches!(self.inner, ModelInner::LlamaQwen(_))
+    }
+
     /// Runs prefix-cached batched prefill + autoregressive decode, invoking `on_token(id, piece)`.
     ///
     /// Automatically reuses the longest matching token prefix already stored in the KV cache
@@ -643,7 +828,7 @@ impl<'a> CaelumModel<'a> {
         self.cached_tokens.extend_from_slice(uncached);
         let prefill_secs = t_prefill.elapsed().as_secs_f64();
 
-        // 3. Autoregressive Decode
+        // 3. Autoregressive Decode (optionally with prompt-lookup speculation)
         let mut sampler = Sampler::new(sampler_cfg.clone());
         let mut history: Vec<u32> = prompt_tokens.to_vec();
         let mut decoder = tokenizer.stream_decoder(true);
@@ -652,59 +837,128 @@ impl<'a> CaelumModel<'a> {
         let t_decode = Instant::now();
         let mut generated = 0usize;
         let mut pos = prompt_tokens.len();
+        let mut finish_reason = FinishReason::Length;
+        let mut draft_tokens = 0usize;
+        let mut accepted_tokens = 0usize;
+        let mut use_spec = self.spec_eligible(sampler_cfg, grammar.is_some());
+        let lookup = PromptLookup::default();
 
         while generated < max_new_tokens && pos < max_ctx {
             if let Some(ref g) = grammar {
                 g.mask_logits(&mut last_logits_vec, tokenizer);
             }
 
-            let next_tok = sampler.sample(&mut last_logits_vec, &history);
-            if tokenizer.is_stop_token(next_tok) {
-                break;
-            }
+            if use_spec {
+                // Leave room for the bonus token so speculation can never overshoot
+                // `max_new_tokens` / `max_ctx` and desync the KV cache from `cached_tokens`.
+                let budget = max_new_tokens
+                    .saturating_sub(generated)
+                    .saturating_sub(1)
+                    .min(max_ctx.saturating_sub(pos).saturating_sub(1));
+                let drafted = lookup.draft(&history);
+                let drafts = &drafted[..drafted.len().min(budget)];
+                if !drafts.is_empty() {
+                    match self.verify_slot(backend, 0, drafts, pos) {
+                        Ok(mut verify) => {
+                            // Compare against the same penalty-aware greedy choice the
+                            // plain path would make, so both paths stay bit-identical.
+                            let mut accepted = 0usize;
+                            let mut ctx: Vec<u32> = history.clone();
+                            let mut predicted = sampler.greedy_token(&mut last_logits_vec, &ctx);
+                            for (i, &d) in drafts.iter().enumerate() {
+                                if d != predicted {
+                                    break;
+                                }
+                                accepted += 1;
+                                ctx.push(d);
+                                predicted = sampler.greedy_token(&mut verify[i], &ctx);
+                            }
+                            draft_tokens += drafts.len();
+                            accepted_tokens += accepted;
 
-            if let Some(ref mut g) = grammar {
-                let raw_bytes = tokenizer.cached_token_bytes(next_tok);
-                g.advance_bytes(raw_bytes);
-            }
+                            let mut stopped = false;
+                            for &tok in &drafts[..accepted] {
+                                if let CommitOutcome::Stop = commit_token(
+                                    tokenizer,
+                                    &mut grammar,
+                                    stop_sequences,
+                                    &mut decoder,
+                                    &mut full_text,
+                                    &mut history,
+                                    &mut generated,
+                                    tok,
+                                    &mut on_token,
+                                ) {
+                                    stopped = true;
+                                    break;
+                                }
+                            }
+                            if stopped {
+                                finish_reason = FinishReason::Stop;
+                                break;
+                            }
 
-            let piece = decoder.push(tokenizer, next_tok);
-            full_text.push_str(&piece);
+                            let bonus = predicted;
+                            if let CommitOutcome::Stop = commit_token(
+                                tokenizer,
+                                &mut grammar,
+                                stop_sequences,
+                                &mut decoder,
+                                &mut full_text,
+                                &mut history,
+                                &mut generated,
+                                bonus,
+                                &mut on_token,
+                            ) {
+                                finish_reason = FinishReason::Stop;
+                                break;
+                            }
 
-            let mut hit_stop = false;
-            if !stop_sequences.is_empty() {
-                for stop in stop_sequences {
-                    if !stop.is_empty() && full_text.ends_with(stop.as_str()) {
-                        let new_len = full_text.len() - stop.len();
-                        full_text.truncate(new_len);
-                        hit_stop = true;
-                        break;
+                            self.cached_tokens.extend_from_slice(&drafts[..accepted]);
+                            pos += accepted;
+
+                            if generated >= max_new_tokens || pos >= max_ctx {
+                                break;
+                            }
+
+                            let logits = self.forward_token(backend, bonus, pos, true)?;
+                            last_logits_vec.copy_from_slice(logits);
+                            self.cached_tokens.push(bonus);
+                            pos += 1;
+                            continue;
+                        }
+                        Err(_) => {
+                            // Verification is unsupported for this configuration; disable it.
+                            use_spec = false;
+                        }
                     }
                 }
             }
-            if !hit_stop {
-                on_token(next_tok, &piece);
-            }
 
-            history.push(next_tok);
-            generated += 1;
-
-            if hit_stop {
+            let next_tok = sampler.sample(&mut last_logits_vec, &history);
+            if let CommitOutcome::Stop = commit_token(
+                tokenizer,
+                &mut grammar,
+                stop_sequences,
+                &mut decoder,
+                &mut full_text,
+                &mut history,
+                &mut generated,
+                next_tok,
+                &mut on_token,
+            ) {
+                finish_reason = FinishReason::Stop;
                 break;
             }
 
-            if let Some(ref g) = grammar {
-                if g.is_complete() {
-                    break;
-                }
+            if generated >= max_new_tokens || pos >= max_ctx {
+                break;
             }
 
-            if generated < max_new_tokens && pos < max_ctx {
-                let logits = self.forward_token(backend, next_tok, pos, true)?;
-                last_logits_vec.copy_from_slice(logits);
-                self.cached_tokens.push(next_tok);
-                pos += 1;
-            }
+            let logits = self.forward_token(backend, next_tok, pos, true)?;
+            last_logits_vec.copy_from_slice(logits);
+            self.cached_tokens.push(next_tok);
+            pos += 1;
         }
 
         let tail = decoder.flush();
@@ -721,8 +975,68 @@ impl<'a> CaelumModel<'a> {
             prefill_secs,
             decode_secs,
             kv_cache_bytes: self.kv_cache_bytes(),
+            finish_reason,
+            draft_tokens,
+            accepted_tokens,
         };
 
         Ok((full_text, stats))
     }
 }
+
+enum CommitOutcome {
+    Continue,
+    Stop,
+}
+
+/// Commits one sampled/accepted token through the shared EOS / grammar / stop / streaming path.
+#[allow(clippy::too_many_arguments)]
+fn commit_token(
+    tokenizer: &Tokenizer,
+    grammar: &mut Option<&mut dyn LogitGrammar>,
+    stop_sequences: &[String],
+    decoder: &mut StreamDecoder,
+    full_text: &mut String,
+    history: &mut Vec<u32>,
+    generated: &mut usize,
+    tok: u32,
+    on_token: &mut dyn FnMut(u32, &str),
+) -> CommitOutcome {
+    if tokenizer.is_stop_token(tok) {
+        return CommitOutcome::Stop;
+    }
+
+    if let Some(g) = grammar.as_mut() {
+        g.advance_bytes(tokenizer.cached_token_bytes(tok));
+    }
+
+    let piece = decoder.push(tokenizer, tok);
+    full_text.push_str(&piece);
+
+    let mut hit_stop = false;
+    for stop in stop_sequences {
+        if !stop.is_empty() && full_text.ends_with(stop.as_str()) {
+            full_text.truncate(full_text.len() - stop.len());
+            hit_stop = true;
+            break;
+        }
+    }
+
+    if !hit_stop {
+        on_token(tok, &piece);
+    }
+
+    history.push(tok);
+    *generated += 1;
+
+    if hit_stop {
+        return CommitOutcome::Stop;
+    }
+    if let Some(g) = grammar.as_ref() {
+        if g.is_complete() {
+            return CommitOutcome::Stop;
+        }
+    }
+    CommitOutcome::Continue
+}
+

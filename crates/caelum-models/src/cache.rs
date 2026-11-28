@@ -181,6 +181,131 @@ impl KvCache {
         }
     }
 
+    /// Serializes the first `n` positions of every layer (K rows then V rows, layer-major)
+    /// into a little-endian blob suitable for the on-disk prefix cache.
+    pub fn export_prefix(&mut self, n: usize) -> Vec<u8> {
+        self.ensure_allocated();
+        let kv_dim = self.num_kv_heads * self.head_dim;
+        let mut out = Vec::new();
+        match &self.storage {
+            KvStorage::F32 { k, v } => {
+                for rows in [k, v] {
+                    for layer in 0..self.num_layers {
+                        for pos in 0..n {
+                            let off = (layer * self.max_seq_len + pos) * kv_dim;
+                            for &x in &rows[off..off + kv_dim] {
+                                out.extend_from_slice(&x.to_le_bytes());
+                            }
+                        }
+                    }
+                }
+            }
+            KvStorage::Q8_0 { blocks_per_head, k, v } => {
+                let blocks_per_pos = self.num_kv_heads * *blocks_per_head;
+                for blocks in [k, v] {
+                    for layer in 0..self.num_layers {
+                        for pos in 0..n {
+                            let base = (layer * self.max_seq_len + pos) * blocks_per_pos;
+                            for b in &blocks[base..base + blocks_per_pos] {
+                                out.extend_from_slice(&b.d.to_le_bytes());
+                                out.extend(b.qs.iter().map(|q| *q as u8));
+                            }
+                        }
+                    }
+                }
+            }
+            KvStorage::Q4_0 { blocks_per_head, k, v } => {
+                let blocks_per_pos = self.num_kv_heads * *blocks_per_head;
+                for blocks in [k, v] {
+                    for layer in 0..self.num_layers {
+                        for pos in 0..n {
+                            let base = (layer * self.max_seq_len + pos) * blocks_per_pos;
+                            for b in &blocks[base..base + blocks_per_pos] {
+                                out.extend_from_slice(&b.d.to_le_bytes());
+                                out.extend_from_slice(&b.qs);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Restores a blob produced by [`KvCache::export_prefix`] into positions `0..n`.
+    pub fn import_prefix(&mut self, n: usize, data: &[u8]) -> caelum_core::Result<()> {
+        let kv_dim = self.num_kv_heads * self.head_dim;
+        let row_bytes = kv_dim * 4;
+        let expected = match &self.storage {
+            KvStorage::F32 { .. } => 2 * self.num_layers * n * row_bytes,
+            KvStorage::Q8_0 { blocks_per_head, .. } => {
+                2 * self.num_layers * n * self.num_kv_heads * *blocks_per_head * (2 + 32)
+            }
+            KvStorage::Q4_0 { blocks_per_head, .. } => {
+                2 * self.num_layers * n * self.num_kv_heads * *blocks_per_head * (2 + 16)
+            }
+        };
+        if n > self.max_seq_len || data.len() != expected {
+            return Err(caelum_core::CaelumError::Runtime(format!(
+                "kv prefix payload mismatch ({} bytes, expected {expected})",
+                data.len()
+            )));
+        }
+        self.ensure_allocated();
+        let mut off = 0usize;
+        match &mut self.storage {
+            KvStorage::F32 { k, v } => {
+                for dst in [k, v] {
+                    for layer in 0..self.num_layers {
+                        for pos in 0..n {
+                            let at = (layer * self.max_seq_len + pos) * kv_dim;
+                            for slot in &mut dst[at..at + kv_dim] {
+                                let b: [u8; 4] = data[off..off + 4].try_into().unwrap();
+                                *slot = f32::from_le_bytes(b);
+                                off += 4;
+                            }
+                        }
+                    }
+                }
+            }
+            KvStorage::Q8_0 { blocks_per_head, k, v } => {
+                let blocks_per_pos = self.num_kv_heads * *blocks_per_head;
+                for dst in [k, v] {
+                    for layer in 0..self.num_layers {
+                        for pos in 0..n {
+                            let at = (layer * self.max_seq_len + pos) * blocks_per_pos;
+                            for block in &mut dst[at..at + blocks_per_pos] {
+                                block.d = u16::from_le_bytes(data[off..off + 2].try_into().unwrap());
+                                off += 2;
+                                for q in &mut block.qs {
+                                    *q = data[off] as i8;
+                                    off += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            KvStorage::Q4_0 { blocks_per_head, k, v } => {
+                let blocks_per_pos = self.num_kv_heads * *blocks_per_head;
+                for dst in [k, v] {
+                    for layer in 0..self.num_layers {
+                        for pos in 0..n {
+                            let at = (layer * self.max_seq_len + pos) * blocks_per_pos;
+                            for block in &mut dst[at..at + blocks_per_pos] {
+                                block.d = u16::from_le_bytes(data[off..off + 2].try_into().unwrap());
+                                off += 2;
+                                block.qs.copy_from_slice(&data[off..off + 16]);
+                                off += 16;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Stores one position's K and V vectors (`length = num_kv_heads * head_dim`) into `(layer, pos)`.
     pub fn store(&mut self, layer: usize, pos: usize, k_vec: &[f32], v_vec: &[f32]) {
         self.ensure_allocated();
