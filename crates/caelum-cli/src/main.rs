@@ -14,11 +14,11 @@ mod tools;
 mod web_assets;
 
 use caelum_core::{
-    dequantize_slice, f32_to_f16, quantize_row_q4_0, quantize_row_q4_k, quantize_row_q8_0,
-    quantize_row_q8_k, BlockQ4_0, BlockQ4_K, BlockQ8_0, BlockQ8_K, DType, Result, TensorBuf,
-    TensorView, QK_K,
+    dequantize_slice, f32_to_f16, quantize_row_q4_0, quantize_row_q4_k, quantize_row_q6_k,
+    quantize_row_q8_0, quantize_row_q8_k, BlockQ4_0, BlockQ4_K, BlockQ6_K, BlockQ8_0, BlockQ8_K,
+    DType, Result, TensorBuf, TensorView, QK_K,
 };
-use caelum_gguf::{write_streaming, GgufFile, GgufValue, StreamTensor};
+use caelum_gguf::{write_streaming, GgufFile, GgufValue, StreamTensor, TensorInfo};
 use caelum_kernels::{Backend, CpuBackend, CpuCaps};
 #[cfg(feature = "gpu")]
 use caelum_kernels::GpuContext;
@@ -121,7 +121,7 @@ fn print_usage() {
 USAGE:
   caelum info
   caelum inspect <model.gguf>
-  caelum quantize <in.gguf> <out.gguf> [--type q8_0|q4_0|q4_k|f16]
+  caelum quantize <in.gguf> <out.gguf> [--type q8_0|q4_0|q4_k|q6_k|q4_k_m|f16]
   caelum run <model.gguf> -p "<prompt>" [OPTIONS]
   caelum chat <model.gguf> [--system "..."] [--kv-q8] [--ctx 4096] [--threads N] [--gpu] [--kv-cache-dir DIR]
   caelum propose <model.gguf> --mode <mode> -p "<prompt>" [--kv-q8] [--threads N] [--max-tokens 512] [--gpu]
@@ -306,7 +306,7 @@ fn cmd_quantize(args: &[String]) -> Result<()> {
             }
             flag if flag.starts_with('-') => {
                 return Err(caelum_core::CaelumError::Runtime(format!(
-                    "unknown quantize option '{flag}' (usage: caelum quantize <in.gguf> <out.gguf> [--type q8_0|q4_0|q4_k|f16])"
+                    "unknown quantize option '{flag}' (usage: caelum quantize <in.gguf> <out.gguf> [--type q8_0|q4_0|q4_k|q6_k|q4_k_m|f16])"
                 )));
             }
             value => positional.push(value.to_string()),
@@ -318,19 +318,21 @@ fn cmd_quantize(args: &[String]) -> Result<()> {
         [src, dst] => (src.clone(), dst.clone()),
         _ => {
             return Err(caelum_core::CaelumError::Runtime(
-                "usage: caelum quantize <in.gguf> <out.gguf> [--type q8_0|q4_0|q4_k|f16]".into(),
+                "usage: caelum quantize <in.gguf> <out.gguf> [--type q8_0|q4_0|q4_k|q6_k|q4_k_m|f16]".into(),
             ))
         }
     };
 
     let target = match type_name.to_ascii_lowercase().as_str() {
-        "q8_0" => DType::Q8_0,
-        "q4_0" => DType::Q4_0,
-        "q4_k" => DType::Q4_K,
-        "f16" => DType::F16,
+        "q8_0" => QuantTarget::Plain(DType::Q8_0),
+        "q4_0" => QuantTarget::Plain(DType::Q4_0),
+        "q4_k" => QuantTarget::Plain(DType::Q4_K),
+        "q6_k" => QuantTarget::Plain(DType::Q6_K),
+        "q4_k_m" => QuantTarget::Q4KM,
+        "f16" => QuantTarget::Plain(DType::F16),
         other => {
             return Err(caelum_core::CaelumError::Runtime(format!(
-                "unsupported --type '{other}' (expected q8_0, q4_0, q4_k or f16)"
+                "unsupported --type '{other}' (expected q8_0, q4_0, q4_k, q6_k, q4_k_m or f16)"
             )))
         }
     };
@@ -353,7 +355,7 @@ fn cmd_quantize(args: &[String]) -> Result<()> {
     let mut converted = 0usize;
     let mut kept = 0usize;
     for (name, info) in &src.tensors {
-        let out_dtype = quantize_target_dtype(info, target);
+        let out_dtype = target.dtype_for(info);
         if out_dtype == info.dtype {
             kept += 1;
         } else {
@@ -433,26 +435,73 @@ fn truncate_name(name: &str, width: usize) -> String {
     format!("…{tail}")
 }
 
-/// Decides the output dtype for one tensor: 2D-or-higher rows divisible by the target
-/// block size get requantized, everything else (norms, biases, odd row lengths) is copied.
-fn quantize_target_dtype(info: &caelum_gguf::TensorInfo, target: DType) -> DType {
-    let inner = info.ggml_dims.first().copied().unwrap_or(0);
-    if info.dtype == target
-        || info.ggml_dims.len() < 2
-        || inner == 0
-        || !inner.is_multiple_of(target.block_size())
-    {
-        info.dtype
-    } else {
-        target
+/// Quantization presets accepted by `caelum quantize --type`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuantTarget {
+    /// Every eligible tensor becomes this dtype.
+    Plain(DType),
+    /// llama.cpp's Q4_K_M mix: Q6_K for the tensors that dominate output quality.
+    Q4KM,
+}
+
+impl QuantTarget {
+    /// Output dtype for one tensor: 2D-or-higher rows divisible by the target block size get
+    /// requantized, everything else (norms, biases, odd row lengths) is copied unchanged.
+    fn dtype_for(self, info: &TensorInfo) -> DType {
+        let base = match self {
+            QuantTarget::Plain(dt) => dt,
+            QuantTarget::Q4KM => {
+                if q4_k_m_wants_q6_k(&info.name) {
+                    DType::Q6_K
+                } else {
+                    DType::Q4_K
+                }
+            }
+        };
+        let inner = info.ggml_dims.first().copied().unwrap_or(0);
+        if info.dtype == base
+            || info.ggml_dims.len() < 2
+            || inner == 0
+            || !inner.is_multiple_of(base.block_size())
+        {
+            info.dtype
+        } else {
+            base
+        }
     }
+
+    fn file_type(self) -> u32 {
+        match self {
+            QuantTarget::Plain(dt) => ggml_file_type_id(dt),
+            QuantTarget::Q4KM => 15,
+        }
+    }
+}
+
+impl std::fmt::Display for QuantTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            QuantTarget::Plain(dt) => write!(f, "{dt}"),
+            QuantTarget::Q4KM => write!(f, "Q4_K_M"),
+        }
+    }
+}
+
+/// Tensors Q4_K_M keeps at 6 bits: the value path (`attn_v`), the residual path (`ffn_down`)
+/// and the output head, where 4-bit error compounds into visible quality loss.
+fn q4_k_m_wants_q6_k(name: &str) -> bool {
+    name.contains("attn_v.weight")
+        || name.contains("attn_qkv.weight")
+        || name.contains("ffn_down.weight")
+        || name == "output.weight"
+        || name.ends_with(".output.weight")
 }
 
 /// Copies source metadata into the output, replacing the file-wide `general.file_type`
 /// and dropping `split.*` keys (the output is written as one file).
 fn quantize_metadata(
     src: &BTreeMap<String, GgufValue>,
-    target: DType,
+    target: QuantTarget,
 ) -> Vec<(String, GgufValue)> {
     let mut metadata: Vec<(String, GgufValue)> = src
         .iter()
@@ -461,7 +510,7 @@ fn quantize_metadata(
         .collect();
     metadata.push((
         "general.file_type".to_string(),
-        GgufValue::U32(ggml_file_type_id(target)),
+        GgufValue::U32(target.file_type()),
     ));
     metadata
 }
@@ -475,8 +524,9 @@ fn ggml_file_type_id(dtype: DType) -> u32 {
         DType::Q8_0 => 7,
         // "mostly Q4_K" is the closest ftype for an all-Q4_K file; Q4_K_M (15) also mixes Q6_K.
         DType::Q4_K => 14,
+        DType::Q6_K => 18,
         DType::Q4_1 => 3,
-        DType::Q5_K | DType::Q6_K | DType::BF16 => 0,
+        DType::Q5_K | DType::BF16 => 0,
     }
 }
 
@@ -509,6 +559,19 @@ fn requantize_tensor(view: &TensorView<'_>, ggml_dims: &[usize], target: DType) 
                 dmin: 0,
                 scales: [0; 12],
                 qs: [0; 128],
+            };
+            n_blocks
+        ]
+    } else {
+        Vec::new()
+    };
+    let mut q6k_blocks = if target == DType::Q6_K {
+        vec![
+            BlockQ6_K {
+                ql: [0; 128],
+                qh: [0; 64],
+                scales: [0; 16],
+                d: 0,
             };
             n_blocks
         ]
@@ -548,6 +611,15 @@ fn requantize_tensor(view: &TensorView<'_>, ggml_dims: &[usize], target: DType) 
                     out.extend_from_slice(&b.dmin.to_le_bytes());
                     out.extend_from_slice(&b.scales);
                     out.extend_from_slice(&b.qs);
+                }
+            }
+            DType::Q6_K => {
+                quantize_row_q6_k(&row_f32, &mut q6k_blocks);
+                for b in &q6k_blocks {
+                    out.extend_from_slice(&b.ql);
+                    out.extend_from_slice(&b.qh);
+                    out.extend(b.scales.iter().map(|&s| s as u8));
+                    out.extend_from_slice(&b.d.to_le_bytes());
                 }
             }
             _ => unreachable!("quantize target validated by the caller"),
@@ -1710,7 +1782,7 @@ mod tests {
             GgufValue::String("llama".into()),
         );
 
-        let out = quantize_metadata(&src, DType::Q8_0);
+        let out = quantize_metadata(&src, QuantTarget::Plain(DType::Q8_0));
         assert!(out.iter().all(|(k, _)| !k.starts_with("split.")));
         assert_eq!(
             out.iter()
@@ -1719,6 +1791,110 @@ mod tests {
             Some(Some(7))
         );
         assert!(out.iter().any(|(k, _)| k == "general.architecture"));
+    }
+
+    #[test]
+    fn q4_k_m_selects_q6_k_only_for_quality_critical_tensors() {
+        for name in [
+            "blk.0.attn_v.weight",
+            "blk.12.ffn_down.weight",
+            "blk.0.attn_qkv.weight",
+            "output.weight",
+        ] {
+            assert!(q4_k_m_wants_q6_k(name), "{name} should be Q6_K");
+        }
+        for name in [
+            "blk.0.attn_q.weight",
+            "blk.0.attn_k.weight",
+            "blk.0.attn_output.weight",
+            "blk.0.ffn_gate.weight",
+            "blk.0.ffn_up.weight",
+            "token_embd.weight",
+        ] {
+            assert!(!q4_k_m_wants_q6_k(name), "{name} should stay Q4_K");
+        }
+    }
+
+    #[test]
+    fn q4_k_m_keeps_1d_and_unaligned_tensors_in_their_dtype() {
+        let norm = TensorInfo {
+            name: "blk.0.attn_norm.weight".into(),
+            ggml_dims: vec![3584],
+            dtype: DType::F32,
+            offset: 0,
+            byte_size: 3584 * 4,
+            shard: 0,
+        };
+        assert_eq!(QuantTarget::Q4KM.dtype_for(&norm), DType::F32);
+
+        let down = TensorInfo {
+            name: "blk.0.ffn_down.weight".into(),
+            ggml_dims: vec![3584, 18944],
+            dtype: DType::F32,
+            offset: 0,
+            byte_size: 3584 * 18944 * 4,
+            shard: 0,
+        };
+        assert_eq!(QuantTarget::Q4KM.dtype_for(&down), DType::Q6_K);
+
+        let gate = TensorInfo {
+            name: "blk.0.ffn_gate.weight".into(),
+            ggml_dims: vec![3584, 18944],
+            dtype: DType::F32,
+            offset: 0,
+            byte_size: 3584 * 18944 * 4,
+            shard: 0,
+        };
+        assert_eq!(QuantTarget::Q4KM.dtype_for(&gate), DType::Q4_K);
+
+        // 48-wide rows cannot be re-blocked at 256 elements.
+        let odd = TensorInfo {
+            name: "blk.0.ffn_gate.weight".into(),
+            ggml_dims: vec![4, 48],
+            dtype: DType::F32,
+            offset: 0,
+            byte_size: 4 * 48 * 4,
+            shard: 0,
+        };
+        assert_eq!(QuantTarget::Q4KM.dtype_for(&odd), DType::F32);
+    }
+
+    #[test]
+    fn quantize_to_q6_k_roundtrip() {
+        let src = tmp("q6-src");
+        let dst = tmp("q6-dst");
+        let vals: Vec<f32> = (0..4 * 256)
+            .map(|i| ((i % 37) as f32 - 18.0) * 0.02)
+            .collect();
+
+        let mut w = caelum_gguf::GgufWriter::new();
+        w.add_meta("general.architecture", GgufValue::String("llama".into()));
+        w.add_tensor_f32("blk.0.ffn_up.weight", vec![4, 256], &vals).unwrap();
+        w.write_to_file(&src).unwrap();
+
+        cmd_quantize(&[
+            src.to_string_lossy().into_owned(),
+            dst.to_string_lossy().into_owned(),
+            "--type".into(),
+            "q6_k".into(),
+        ])
+        .unwrap();
+
+        let out = GgufFile::open(&dst).unwrap();
+        assert_eq!(out.tensors["blk.0.ffn_up.weight"].dtype, DType::Q6_K);
+        assert_eq!(
+            out.metadata.get("general.file_type").unwrap().as_u64(),
+            Some(18),
+            "Q6_K output must report file_type 18"
+        );
+
+        let got = out.tensor("blk.0.ffn_up.weight").unwrap().to_f32_vec().unwrap();
+        for (a, b) in vals.iter().zip(got.iter()) {
+            assert!((a - b).abs() < 0.01, "a={a} b={b}");
+        }
+
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dst);
     }
 
     #[test]

@@ -297,6 +297,107 @@ fn q4_k_sub_block_scale(x: &[f32], quants: &mut [u8]) -> (f32, f32) {
     (scale, -lo)
 }
 
+/// Quantizes an `f32` row (multiple of 256) into `Q6_K` super-blocks.
+///
+/// Sixteen 16-element sub-blocks each carry an int8 scale, all sharing one f16 factor. The sign
+/// of a sub-block scale is chosen so that its largest-magnitude weight maps to -32: the quants
+/// span `-32..=31`, so +32 would not be representable and the peak would be clipped.
+pub fn quantize_row_q6_k(src: &[f32], dst: &mut [BlockQ6_K]) {
+    debug_assert_eq!(src.len(), dst.len() * QK_K);
+    for (block, chunk) in dst.iter_mut().zip(src.as_chunks::<QK_K>().0) {
+        let mut scales = [0.0f32; 16];
+        let mut quants = [0u8; QK_K];
+
+        for g in 0..16 {
+            scales[g] = q6_k_sub_block_scale(&chunk[g * 16..(g + 1) * 16]);
+        }
+
+        let max_abs = scales.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        block.d = f32_to_f16(max_abs / 127.0);
+        let d = f16_to_f32(block.d);
+
+        let mut sc8 = [0i8; 16];
+        for g in 0..16 {
+            sc8[g] = if d != 0.0 {
+                (scales[g] / d).round().clamp(-127.0, 127.0) as i8
+            } else {
+                0
+            };
+        }
+        block.scales = sc8;
+
+        // Final quants against the step the decoder will reconstruct from.
+        for g in 0..16 {
+            let step = d * sc8[g] as f32;
+            let sub = &chunk[g * 16..(g + 1) * 16];
+            let out = &mut quants[g * 16..(g + 1) * 16];
+            if step == 0.0 {
+                out.fill(32); // stored zero point
+                continue;
+            }
+            for (q, &v) in out.iter_mut().zip(sub.iter()) {
+                *q = ((v / step).round().clamp(-32.0, 31.0) as i32 + 32) as u8;
+            }
+        }
+
+        // Two 128-value halves; within a half the four 32-wide groups interleave nibbles.
+        let mut ql = [0u8; 128];
+        let mut qh = [0u8; 64];
+        for half in 0..2 {
+            let q = &quants[half * 128..(half + 1) * 128];
+            for l in 0..32 {
+                let v1 = q[l];
+                let v2 = q[32 + l];
+                let v3 = q[64 + l];
+                let v4 = q[96 + l];
+                ql[half * 64 + l] = (v1 & 0x0F) | ((v3 & 0x0F) << 4);
+                ql[half * 64 + l + 32] = (v2 & 0x0F) | ((v4 & 0x0F) << 4);
+                qh[half * 32 + l] =
+                    (v1 >> 4) | ((v2 >> 4) << 2) | ((v3 >> 4) << 4) | ((v4 >> 4) << 6);
+            }
+        }
+        block.ql = ql;
+        block.qh = qh;
+    }
+}
+
+/// Least-squares refined signed scale for one 16-element `Q6_K` sub-block.
+fn q6_k_sub_block_scale(x: &[f32]) -> f32 {
+    let mut amax = 0.0f32;
+    let mut signed_max = 0.0f32;
+    for &v in x {
+        if v.abs() > amax {
+            amax = v.abs();
+            signed_max = v;
+        }
+    }
+    if amax == 0.0 {
+        return 0.0;
+    }
+
+    let mut iscale = -32.0 / signed_max;
+    let mut scale = 1.0 / iscale;
+    let mut q = [0.0f32; 16];
+    for _ in 0..5 {
+        let mut sum_qx = 0.0f32;
+        let mut sum_q2 = 0.0f32;
+        for (qi, &v) in q.iter_mut().zip(x.iter()) {
+            let l = (iscale * v).round().clamp(-32.0, 31.0);
+            *qi = l;
+            sum_qx += l * v;
+            sum_q2 += l * l;
+        }
+        if sum_q2 > 0.0 {
+            scale = sum_qx / sum_q2;
+        }
+        if scale == 0.0 {
+            break;
+        }
+        iscale = 1.0 / scale;
+    }
+    scale
+}
+
 /// Dequantizes a `Q4_0` byte slice into `dst: &mut [f32]`.
 pub fn dequantize_row_q4_0(raw: &[u8], dst: &mut [f32]) {
     let nb = dst.len() / QK4_0;
@@ -560,6 +661,97 @@ mod tests {
             };
             let mut dst = vec![0.0f32; QK_K];
             dequantize_row_q4_k(raw, &mut dst);
+            for v in &dst {
+                assert!(v.is_finite(), "non-finite output for constant {value}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_q6_k_roundtrip() {
+        let mut seed = 0x0bad_c0de_u64;
+        let src: Vec<f32> = (0..QK_K * 3)
+            .map(|i| {
+                let base = ((i % 64) as f32 / 64.0 - 0.5) * 0.8;
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let noise = ((seed >> 33) as f32 / (1u64 << 31) as f32) - 1.0;
+                base + 0.02 * noise
+            })
+            .collect();
+
+        let mut blocks = vec![
+            BlockQ6_K {
+                ql: [0; 128],
+                qh: [0; 64],
+                scales: [0; 16],
+                d: 0,
+            };
+            3
+        ];
+        quantize_row_q6_k(&src, &mut blocks);
+
+        let raw =
+            unsafe { std::slice::from_raw_parts(blocks.as_ptr() as *const u8, blocks.len() * 210) };
+        let mut dst = vec![0.0f32; src.len()];
+        dequantize_row_q6_k(raw, &mut dst);
+
+        let mut max_err = 0.0f32;
+        let mut sum_sq = 0.0f32;
+        for (a, b) in src.iter().zip(dst.iter()) {
+            let e = (a - b).abs();
+            max_err = max_err.max(e);
+            sum_sq += e * e;
+        }
+        let rms = (sum_sq / src.len() as f32).sqrt();
+        assert!(max_err < 0.02, "max_err={max_err}");
+        assert!(rms < 0.005, "rms={rms}");
+    }
+
+    #[test]
+    fn test_q6_k_peak_uses_the_representable_extreme() {
+        // A lone large positive value must land on -32 (the representable end), not be
+        // clipped at +31, which would cost a full step on the peak.
+        let mut src = vec![0.05f32; QK_K];
+        src[3] = 5.0;
+        let mut blocks = vec![
+            BlockQ6_K {
+                ql: [0; 128],
+                qh: [0; 64],
+                scales: [0; 16],
+                d: 0,
+            };
+            1
+        ];
+        quantize_row_q6_k(&src, &mut blocks);
+        let raw = unsafe { std::slice::from_raw_parts(blocks.as_ptr() as *const u8, 210) };
+        let mut dst = vec![0.0f32; QK_K];
+        dequantize_row_q6_k(raw, &mut dst);
+        assert!(
+            (dst[3] - 5.0).abs() < 0.01,
+            "peak reconstructed as {}",
+            dst[3]
+        );
+    }
+
+    #[test]
+    fn test_q6_k_degenerate_blocks() {
+        for value in [0.0f32, 0.5, -0.25] {
+            let src = vec![value; QK_K];
+            let mut blocks = vec![
+                BlockQ6_K {
+                    ql: [0; 128],
+                    qh: [0; 64],
+                    scales: [0; 16],
+                    d: 0,
+                };
+                1
+            ];
+            quantize_row_q6_k(&src, &mut blocks);
+            let raw = unsafe { std::slice::from_raw_parts(blocks.as_ptr() as *const u8, 210) };
+            let mut dst = vec![0.0f32; QK_K];
+            dequantize_row_q6_k(raw, &mut dst);
             for v in &dst {
                 assert!(v.is_finite(), "non-finite output for constant {value}");
             }
