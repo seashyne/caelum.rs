@@ -1302,7 +1302,17 @@ fn spirv_xmx_q4_or_q5_k(
 
 /// Generate a SPIR-V 1.5 Intel XMX (`8x16x16`) **4-byte-aligned `Q6_K × F32` GEMM** (`k_tile = 128`).
 pub fn spirv_xmx_q6_k(cfg: XmxTileCfg, b_col_major: bool, dbuf: bool) -> Vec<u32> {
-    assert_eq!(cfg.k_tile, 128, "Q6_K XMX expects k_tile = 128 (one Q6_K half-block)");
+    assert!(
+        cfg.k_tile == 64 || cfg.k_tile == 128,
+        "Q6_K XMX expects k_tile = 64 (one quarter-block) or 128 (half-block)"
+    );
+    // A Q6_K block holds 256 weights as 128 `ql` bytes, 64 `qh` bytes and 16 int8
+    // scales. The block splits into four 64-weight quarters; consecutive quarters
+    // differ only in which nibble of `ql` and which bit pair of `qh` they read, so a
+    // 64-wide K tile is exactly one quarter and a 128-wide tile is two of them.
+    // Keeping the 64-wide form available lets Q6_K use the same 4-accumulator tile
+    // geometry as Q4_K instead of the single-accumulator 16x32 tile.
+    let n_sub = cfg.k_tile / 64;
     emit_xmx_gemm_loop(cfg, false, b_col_major, dbuf, |s, io, k_phi, buf_off| {
         let wg_size = cfg.wg_size();
         let c_1 = s.u32_c(1);
@@ -1317,25 +1327,12 @@ pub fn spirv_xmx_q6_k(cfg: XmxTileCfg, b_col_major: bool, dbuf: bool) -> Vec<u32
         let c_48 = s.u32_c(48);
         let c_52 = s.u32_c(52);
         let c_53 = s.u32_c(53);
-        let c_64 = s.u32_c(64);
-        let c_96 = s.u32_c(96);
         let c_0xf = s.u32_c(0xF);
         let c_i32_32 = s.i32_c(-32);
         let c_kstride_b = s.u32_c(io.k_stride_b);
 
         let nb = s.shr(io.p_cols, c_8);
         let row_blk_stride = s.umul(nb, c_53);
-        let in_k_tile = s.ult(k_phi, io.p_cols);
-        let k_w = s.select(s.t_u32, in_k_tile, k_phi, io.c_0);
-        let blk_idx = s.shr(k_w, c_8);
-        let k_div128 = s.shr(k_w, c_7);
-        let half = s.and(k_div128, c_1);
-
-        let ql_half_off = s.shl(half, c_4); // half * 16
-        let qh_half_off = s.shl(half, c_3); // half * 8
-        let qh_base_blk = s.uadd(c_32, qh_half_off);
-        let sc_half_off = s.shl(half, c_1); // half * 2
-        let sc_base_blk = s.uadd(c_48, sc_half_off);
 
         assert_eq!(
             (cfg.n_tile * 8) % wg_size,
@@ -1359,95 +1356,97 @@ pub fn spirv_xmx_q6_k(cfg: XmxTileCfg, b_col_major: bool, dbuf: bool) -> Vec<u32
             let safe_r = s.select(s.t_u32, in_r, g_r, io.c_0);
 
             let r_base = s.umul(safe_r, row_blk_stride);
-            let b_off = s.umul(blk_idx, c_53);
-            let blk = s.uadd(r_base, b_off);
-
-            let d_idx = s.uadd(blk, c_52);
-            let pd = s.access(io.tp_ssbo_u32, io.var_w, &[io.c_0, d_idx]);
-            let d_u = s.load(s.t_u32, pd);
-            let d = s.bitcast_f32(d_u);
-
-            let sc0_off = s.uadd(blk, sc_base_blk);
-            let sc1_off = s.uadd(sc0_off, c_1);
-            let psc0 = s.access(io.tp_ssbo_u32, io.var_w, &[io.c_0, sc0_off]);
-            let psc1 = s.access(io.tp_ssbo_u32, io.var_w, &[io.c_0, sc1_off]);
-            let sc_u0 = s.load(s.t_u32, psc0);
-            let sc_u1 = s.load(s.t_u32, psc1);
-            let sc_w0 = s.un(op::BITCAST, s.t_i32, sc_u0);
-            let sc_w1 = s.un(op::BITCAST, s.t_i32, sc_u1);
-
-            let u_hi = s.shr(u, c_2); // 0 if l<16, 1 if l>=16
-            let is_sh = s.shl(u_hi, c_3); // 0 or 8
+            // `u` selects one u32 of `ql` (4 weights) and of `qh` (4 weights); its
+            // 16-value scale group is u/4, so the two scales it needs are bytes
+            // u/4 and u/4+2 of the quarter's scale word.
+            let u_sg = s.shr(u, c_2);
+            let is_sh = s.shl(u_sg, c_3);
             let is_sh16 = s.uadd(is_sh, c_16);
-            let s0_i = s.sextract(sc_w0, is_sh, c_8);
-            let s2_i = s.sextract(sc_w0, is_sh16, c_8);
-            let s4_i = s.sextract(sc_w1, is_sh, c_8);
-            let s6_i = s.sextract(sc_w1, is_sh16, c_8);
-            let s0_f = s.s2f(s0_i);
-            let s2_f = s.s2f(s2_i);
-            let s4_f = s.s2f(s4_i);
-            let s6_f = s.s2f(s6_i);
-            let ds0 = s.fmul(d, s0_f);
-            let ds2 = s.fmul(d, s2_f);
-            let ds4 = s.fmul(d, s4_f);
-            let ds6 = s.fmul(d, s6_f);
-
-            let ql0_in_blk = s.uadd(ql_half_off, u);
-            let ql1_in_blk = s.uadd(ql0_in_blk, c_8);
-            let qh_in_blk = s.uadd(qh_base_blk, u);
-            let ql0_idx = s.uadd(blk, ql0_in_blk);
-            let ql1_idx = s.uadd(blk, ql1_in_blk);
-            let qh_idx = s.uadd(blk, qh_in_blk);
-            let pql0 = s.access(io.tp_ssbo_u32, io.var_w, &[io.c_0, ql0_idx]);
-            let pql1 = s.access(io.tp_ssbo_u32, io.var_w, &[io.c_0, ql1_idx]);
-            let pqh = s.access(io.tp_ssbo_u32, io.var_w, &[io.c_0, qh_idx]);
-            let ql0 = s.load(s.t_u32, pql0);
-            let ql1 = s.load(s.t_u32, pql1);
-            let qh = s.load(s.t_u32, pqh);
-
             let k_u_base = s.shl(u, c_2);
             let n_base = if b_col_major { s.umul(n, c_kstride_b) } else { n };
 
-            for j in 0..4u32 {
-                let sh_j = s.u32_c(j * 8);
-                let q0b = s.uextract(ql0, sh_j, c_8);
-                let q1b = s.uextract(ql1, sh_j, c_8);
-                let qhb = s.uextract(qh, sh_j, c_8);
+            for sub in 0..n_sub {
+                let c_sub = s.u32_c(sub * 64);
+                let k_sub = s.uadd(k_phi, c_sub);
+                let in_k = s.ult(k_sub, io.p_cols);
+                let kw = s.select(s.t_u32, in_k, k_sub, io.c_0);
+                let kw_blk = s.shr(kw, c_8);
+                let blk_off = s.umul(kw_blk, c_53);
+                let blk = s.uadd(r_base, blk_off);
 
-                let q0_lo = s.and(q0b, c_0xf);
-                let q1_lo = s.and(q1b, c_0xf);
-                let q0_hi = s.shr(q0b, c_4);
-                let q1_hi = s.shr(q1b, c_4);
+                let d_idx = s.uadd(blk, c_52);
+                let pd = s.access(io.tp_ssbo_u32, io.var_w, &[io.c_0, d_idx]);
+                let d_u = s.load(s.t_u32, pd);
+                let d = s.bitcast_f32(d_u);
 
-                let qh0 = s.uextract(qhb, io.c_0, c_2);
-                let qh1 = s.uextract(qhb, c_2, c_2);
-                let qh2 = s.uextract(qhb, c_4, c_2);
-                let qh3 = s.uextract(qhb, c_6, c_2);
-                let h0 = s.shl(qh0, c_4);
-                let h1 = s.shl(qh1, c_4);
-                let h2 = s.shl(qh2, c_4);
-                let h3 = s.shl(qh3, c_4);
+                // Quarter index selects the nibble (q&1) and the half-block (q>>1).
+                let kw_q = s.shr(kw, c_6);
+                let q = s.and(kw_q, c_3);
+                let sc_base = s.uadd(c_48, q);
+                let sc_idx = s.uadd(blk, sc_base);
+                let psc = s.access(io.tp_ssbo_u32, io.var_w, &[io.c_0, sc_idx]);
+                let sc_u = s.load(s.t_u32, psc);
+                let sc_w = s.un(op::BITCAST, s.t_i32, sc_u);
+                let sc_a = s.sextract(sc_w, is_sh, c_8);
+                let sc_b = s.sextract(sc_w, is_sh16, c_8);
+                let sc_a_f = s.s2f(sc_a);
+                let sc_b_f = s.s2f(sc_b);
+                let ds_a = s.fmul(d, sc_a_f);
+                let ds_b = s.fmul(d, sc_b_f);
 
-                let c_j = s.u32_c(j);
-                let k0 = s.uadd(k_u_base, c_j);
-                let k1 = s.uadd(k0, c_32);
-                let k2 = s.uadd(k0, c_64);
-                let k3 = s.uadd(k0, c_96);
+                let half = s.shr(q, c_1);
+                let ql_off = s.shl(half, c_4);
+                let qh_half = s.shl(half, c_3);
+                let qh_off = s.uadd(c_32, qh_half);
+                let q_par = s.and(q, c_1);
+                let nib = s.shl(q_par, c_2);
+                let nib_hi = s.uadd(nib, c_2);
 
-                for (q_low, h_bits, ds, k_off) in [
-                    (q0_lo, h0, ds0, k0),
-                    (q1_lo, h1, ds2, k1),
-                    (q0_hi, h2, ds4, k2),
-                    (q1_hi, h3, ds6, k3),
-                ] {
-                    let q6_u = s.or(q_low, h_bits);
-                    let q6_u_i = s.un(op::BITCAST, s.t_i32, q6_u);
-                    let q6_i = s.bin(op::I_ADD, s.t_i32, q6_u_i, c_i32_32);
-                    let q6_f = s.s2f(q6_i);
-                    let w_f32 = s.fmul(ds, q6_f);
-                    let w_f16 = s.f32_to_f16(w_f32);
-                    let w_sel = s.select(s.t_f16, in_r, w_f16, s.f16_zero);
-                    emit_store_sh_b(s, io, b_col_major, c_kstride_b, k_off, n_base, w_sel, buf_off);
+                let ql0_u = s.uadd(ql_off, u);
+                let i_ql0 = s.uadd(blk, ql0_u);
+                let i_ql1 = s.uadd(i_ql0, c_8);
+                let qh_u = s.uadd(qh_off, u);
+                let i_qh = s.uadd(blk, qh_u);
+                let p_ql0 = s.access(io.tp_ssbo_u32, io.var_w, &[io.c_0, i_ql0]);
+                let p_ql1 = s.access(io.tp_ssbo_u32, io.var_w, &[io.c_0, i_ql1]);
+                let p_qh = s.access(io.tp_ssbo_u32, io.var_w, &[io.c_0, i_qh]);
+                let ql0 = s.load(s.t_u32, p_ql0);
+                let ql1 = s.load(s.t_u32, p_ql1);
+                let qh = s.load(s.t_u32, p_qh);
+
+                let k_base = s.uadd(k_u_base, c_sub);
+
+                for j in 0..4u32 {
+                    let sh_j = s.u32_c(j * 8);
+                    let q0b = s.uextract(ql0, sh_j, c_8);
+                    let q1b = s.uextract(ql1, sh_j, c_8);
+                    let qhb = s.uextract(qh, sh_j, c_8);
+                    let q0_s = s.shr(q0b, nib);
+                    let q1_s = s.shr(q1b, nib);
+                    let h0_s = s.shr(qhb, nib);
+                    let h1_s = s.shr(qhb, nib_hi);
+                    let q0 = s.and(q0_s, c_0xf);
+                    let q1 = s.and(q1_s, c_0xf);
+                    let h0 = s.and(h0_s, c_3);
+                    let h1 = s.and(h1_s, c_3);
+                    let h0_p = s.shl(h0, c_4);
+                    let h1_p = s.shl(h1, c_4);
+                    let q_lo = s.or(q0, h0_p);
+                    let q_hi = s.or(q1, h1_p);
+
+                    let c_j = s.u32_c(j);
+                    let k0 = s.uadd(k_base, c_j);
+                    let k1 = s.uadd(k0, c_32);
+
+                    for (qu, ds, k_off) in [(q_lo, ds_a, k0), (q_hi, ds_b, k1)] {
+                        let qu_i = s.un(op::BITCAST, s.t_i32, qu);
+                        let q6_i = s.bin(op::I_ADD, s.t_i32, qu_i, c_i32_32);
+                        let q6_f = s.s2f(q6_i);
+                        let w_f32 = s.fmul(ds, q6_f);
+                        let w_f16 = s.f32_to_f16(w_f32);
+                        let w_sel = s.select(s.t_f16, in_r, w_f16, s.f16_zero);
+                        emit_store_sh_b(s, io, b_col_major, c_kstride_b, k_off, n_base, w_sel, buf_off);
+                    }
                 }
             }
         }
@@ -1754,6 +1753,11 @@ mod tests {
             ("Q5_K M16N32K128 dbuf", DType::Q5_K, spirv_xmx_q5_k(CFG_M16_N32_K128, true, true), CFG_M16_N32_K128, 73, 512, 13),
             ("Q6_K M16N32K128    ", DType::Q6_K, spirv_xmx_q6_k(CFG_M16_N32_K128, true, false), CFG_M16_N32_K128, 73, 512, 13),
             ("Q6_K M16N32K128 dbuf", DType::Q6_K, spirv_xmx_q6_k(CFG_M16_N32_K128, true, true), CFG_M16_N32_K128, 73, 512, 13),
+            // 64-wide K tile: one Q6_K quarter-block per step, the form that lets Q6_K
+            // use the 4-accumulator 32x64 tile.
+            ("Q6_K M32N64K64     ", DType::Q6_K, spirv_xmx_q6_k(CFG_M32_N64_K64, true, false), CFG_M32_N64_K64, 73, 512, 21),
+            ("Q6_K M32N64K64 dbuf", DType::Q6_K, spirv_xmx_q6_k(CFG_M32_N64_K64, true, true), CFG_M32_N64_K64, 73, 512, 21),
+            ("Q6_K M32N64K64 tall", DType::Q6_K, spirv_xmx_q6_k(CFG_M32_N64_K64, true, false), CFG_M32_N64_K64, 3584, 18944, 256),
             ("F16  M16N32K64     ", DType::F16, spirv_xmx_f16(CFG_M16_N32_K64, true, false), CFG_M16_N32_K64, 73, 128, 13),
             ("F16  M16N32K64 dbuf", DType::F16, spirv_xmx_f16(CFG_M16_N32_K64, true, true), CFG_M16_N32_K64, 73, 128, 13),
             ("F32  M16N32K64     ", DType::F32, spirv_xmx_f32(CFG_M16_N32_K64, true, false), CFG_M16_N32_K64, 73, 112, 13),
@@ -1764,3 +1768,4 @@ mod tests {
         }
     }
 }
+

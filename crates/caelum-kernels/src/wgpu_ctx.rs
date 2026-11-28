@@ -111,6 +111,7 @@ pub struct XmxPipelines {
     pub q5_k_m16: wgpu::ComputePipeline,
     pub q6_k_m8: wgpu::ComputePipeline,
     pub q6_k_m16: wgpu::ComputePipeline,
+    pub q6_k_prefill: wgpu::ComputePipeline,
     pub f16_m16: wgpu::ComputePipeline,
     pub f32_m16: wgpu::ComputePipeline,
 }
@@ -542,7 +543,9 @@ impl GpuContext {
                     }
                 }
                 DType::Q6_K => {
-                    if batch >= 9 {
+                    if batch >= 17 {
+                        Some((&xmx.q6_k_prefill, crate::spv_xmx::CFG_M16_N64_K64))
+                    } else if batch >= 9 {
                         Some((&xmx.q6_k_m16, crate::spv_xmx::CFG_M16_N32_K128))
                     } else if batch >= 4 {
                         Some((&xmx.q6_k_m8, crate::spv_xmx::CFG_M8_N32_K128))
@@ -1316,6 +1319,7 @@ fn build_pipelines(
             q5_k_m16: spv_comp("xmx_q5k_m16", spirv_xmx_q5_k(CFG_M16_N32_K128, true, dbuf_for(CFG_M16_N32_K128)), CFG_M16_N32_K128),
             q6_k_m8: spv_comp("xmx_q6k_m8", spirv_xmx_q6_k(CFG_M8_N32_K128, true, dbuf_for(CFG_M8_N32_K128)), CFG_M8_N32_K128),
             q6_k_m16: spv_comp("xmx_q6k_m16", spirv_xmx_q6_k(CFG_M16_N32_K128, true, dbuf_for(CFG_M16_N32_K128)), CFG_M16_N32_K128),
+            q6_k_prefill: spv_comp("xmx_q6k_prefill", spirv_xmx_q6_k(CFG_M16_N64_K64, true, dbuf_for(CFG_M16_N64_K64)), CFG_M16_N64_K64),
             f16_m16: spv_comp("xmx_f16_m16", spirv_xmx_f16(CFG_M16_N32_K64, true, dbuf_for(CFG_M16_N32_K64)), CFG_M16_N32_K64),
             f32_m16: spv_comp("xmx_f32_m16", spirv_xmx_f32(CFG_M16_N32_K64, true, dbuf_for(CFG_M16_N32_K64)), CFG_M16_N32_K64),
         })
