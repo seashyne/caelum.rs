@@ -786,14 +786,14 @@ impl<'a> WgpuLlamaQwenModel<'a> {
                 // Gate + Up + SwiGLU (weight-reusing B4 GEMM for b >= 2)
                 dispatch_matmul(&self.gpu, &mut pass, &mut self.arena, &layer.bg_w_gate, layer.w_gate_dtype, ffn, h, b)?;
                 dispatch_matmul(&self.gpu, &mut pass, &mut self.arena, &layer.bg_w_up, layer.w_up_dtype, ffn, h, b)?;
-                let u_sw = self.arena.push_u32x4((b * ffn) as u32, 0, 0, 0);
+                let u_sw = self.arena.push_u32x4((b * ffn) as u32, ffn as u32, 0, 0);
                 let act_pipeline = match self.config.activation {
                     FfnActivation::GeGlu => &self.gpu.pipelines.geglu,
                     _ => &self.gpu.pipelines.swiglu,
                 };
                 pass.set_pipeline(act_pipeline);
                 pass.set_bind_group(0, &self.bg_swiglu, &[u_sw]);
-                pass.dispatch_workgroups(((b * ffn) as u32).div_ceil(64), 1, 1);
+                pass.dispatch_workgroups((ffn as u32).div_ceil(64), b as u32, 1);
 
                 dispatch_matmul(&self.gpu, &mut pass, &mut self.arena, &layer.bg_w_down, layer.w_down_dtype, h, ffn, b)?;
                 if let Some(bg) = &layer.bg_post_ffw_norm {
@@ -1049,14 +1049,14 @@ impl<'a> WgpuLlamaQwenModel<'a> {
                     } else {
                         dispatch_matmul(&self.gpu, &mut pass, &mut self.arena, &layer.bg_w_gate, layer.w_gate_dtype, ffn, h, b)?;
                         dispatch_matmul(&self.gpu, &mut pass, &mut self.arena, &layer.bg_w_up, layer.w_up_dtype, ffn, h, b)?;
-                        let u_sw = self.arena.push_u32x4((b * ffn) as u32, 0, 0, 0);
+                        let u_sw = self.arena.push_u32x4((b * ffn) as u32, ffn as u32, 0, 0);
                         let act_pipeline = match self.config.activation {
                             FfnActivation::GeGlu => &self.gpu.pipelines.geglu,
                             _ => &self.gpu.pipelines.swiglu,
                         };
                         pass.set_pipeline(act_pipeline);
                         pass.set_bind_group(0, &self.bg_swiglu, &[u_sw]);
-                        pass.dispatch_workgroups(((b * ffn) as u32).div_ceil(64), 1, 1);
+                        pass.dispatch_workgroups((ffn as u32).div_ceil(64), b as u32, 1);
                     }
 
                     // Down projection (`hb -> dx`) + Fused Residual Add & Next Layer RMSNorm (or Output Norm!)

@@ -1577,15 +1577,20 @@ fn main(
 "#;
 
 /// Fused SwiGLU `GATE[i] = (GATE[i] / (1 + exp(-GATE[i]))) * UP[i]`.
+///
+/// Dispatched 2-D as `(ceil(ffn/64), batch)`: `P.len` is the flat element count
+/// (`batch * ffn`) and `P.stride` is `ffn`, so a wide FFN never needs a single
+/// dispatch dimension above the 65,535 workgroup limit.
 pub const SHADER_SWIGLU: &str = r#"
-struct Params { len: u32, _p0: u32, _p1: u32, _p2: u32 }
+struct Params { len: u32, stride: u32, _p1: u32, _p2: u32 }
 @group(0) @binding(0) var<storage, read_write> GATE: array<f32>;
 @group(0) @binding(1) var<storage, read> UP: array<f32>;
 @group(0) @binding(2) var<uniform> P: Params;
 
 @compute @workgroup_size(64, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+    if (gid.x >= P.stride) { return; }
+    let i = gid.y * P.stride + gid.x;
     if (i < P.len) {
         let g = GATE[i];
         GATE[i] = (g / (1.0 + exp(-g))) * UP[i];
@@ -1595,14 +1600,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 /// Fused GeGLU (Gemma 2/3/4): `GATE[i] = gelu_tanh(GATE[i]) * UP[i]`.
 pub const SHADER_GEGLU: &str = r#"
-struct Params { len: u32, _p0: u32, _p1: u32, _p2: u32 }
+struct Params { len: u32, stride: u32, _p1: u32, _p2: u32 }
 @group(0) @binding(0) var<storage, read_write> GATE: array<f32>;
 @group(0) @binding(1) var<storage, read> UP: array<f32>;
 @group(0) @binding(2) var<uniform> P: Params;
 
 @compute @workgroup_size(64, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+    if (gid.x >= P.stride) { return; }
+    let i = gid.y * P.stride + gid.x;
     if (i < P.len) {
         let g = GATE[i];
         let inner = 0.7978845608 * (g + 0.044715 * g * g * g);

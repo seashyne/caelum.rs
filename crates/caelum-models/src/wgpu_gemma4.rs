@@ -555,10 +555,10 @@ impl<'a> WgpuGemma4Model<'a> {
                 // GeGLU FFN
                 Self::dispatch_matmul(&self.gpu, &mut self.arena, &mut pass, layer.w_gate_dt, &layer.bg_w_gate, ffn, h, b)?;
                 Self::dispatch_matmul(&self.gpu, &mut self.arena, &mut pass, layer.w_up_dt, &layer.bg_w_up, ffn, h, b)?;
-                let off_ge = self.arena.push_u32x4((b * ffn) as u32, 0, 0, 0);
+                let off_ge = self.arena.push_u32x4((b * ffn) as u32, ffn as u32, 0, 0);
                 pass.set_pipeline(&p.geglu);
                 pass.set_bind_group(0, &self.bg_geglu, &[off_ge]);
-                pass.dispatch_workgroups((b * ffn).div_ceil(64) as u32, 1, 1);
+                pass.dispatch_workgroups(ffn.div_ceil(64) as u32, b as u32, 1);
 
                 Self::dispatch_matmul(&self.gpu, &mut self.arena, &mut pass, layer.w_down_dt, &layer.bg_w_down, h, ffn, b)?;
                 let off_pfn = self.arena.push_u32x4(h as u32, b as u32, eps_bits, 0);
