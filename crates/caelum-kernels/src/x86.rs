@@ -1,6 +1,6 @@
 //! x86_64 AVX2 + FMA SIMD kernels for F32 and W4A8/W8A8 quantized dot products.
 
-use caelum_core::{f16_to_f32, quant::get_scale_min_k4, BlockQ8_0, BlockQ8_K};
+use caelum_core::{bf16_to_f32, f16_to_f32, quant::get_scale_min_k4, BlockQ8_0, BlockQ8_K};
 use std::arch::x86_64::*;
 
 #[inline]
@@ -93,6 +93,44 @@ pub unsafe fn dot_f16_bytes_avx2(raw: &[u8], x: &[f32]) -> f32 {
     while i < n {
         let b = &raw[i * 2..i * 2 + 2];
         sum += f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * *x.get_unchecked(i);
+        i += 1;
+    }
+    sum
+}
+
+/// 8-wide AVX2 + FMA dot product between unaligned little-endian bf16 bytes and `x: &[f32]`.
+///
+/// bf16 is the top half of an f32, so widening is a zero-extend plus a 16-bit shift - no
+/// conversion instruction is needed and plain AVX2 is enough.
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn dot_bf16_bytes_avx2(raw: &[u8], x: &[f32]) -> f32 {
+    let n = x.len();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    let w_ptr = raw.as_ptr() as *const __m128i;
+    let x_ptr = x.as_ptr();
+
+    while i + 16 <= n {
+        let b0 = _mm256_cvtepu16_epi32(_mm_loadu_si128(w_ptr.add(i / 8)));
+        let b1 = _mm256_cvtepu16_epi32(_mm_loadu_si128(w_ptr.add(i / 8 + 1)));
+        let w0 = _mm256_castsi256_ps(_mm256_slli_epi32(b0, 16));
+        let w1 = _mm256_castsi256_ps(_mm256_slli_epi32(b1, 16));
+        acc0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x_ptr.add(i)), acc0);
+        acc1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x_ptr.add(i + 8)), acc1);
+        i += 16;
+    }
+    while i + 8 <= n {
+        let b = _mm256_cvtepu16_epi32(_mm_loadu_si128(w_ptr.add(i / 8)));
+        let w = _mm256_castsi256_ps(_mm256_slli_epi32(b, 16));
+        acc0 = _mm256_fmadd_ps(w, _mm256_loadu_ps(x_ptr.add(i)), acc0);
+        i += 8;
+    }
+
+    let mut sum = hsum256_ps(_mm256_add_ps(acc0, acc1));
+    while i < n {
+        let b = &raw[i * 2..i * 2 + 2];
+        sum += bf16_to_f32(u16::from_le_bytes([b[0], b[1]])) * *x.get_unchecked(i);
         i += 1;
     }
     sum
@@ -957,7 +995,7 @@ pub unsafe fn dot_q5_k_q8_k_batch4_avx2(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use caelum_core::f32_to_f16;
+    use caelum_core::{f32_to_bf16, f32_to_f16};
 
     fn have_avx2_f16c() -> bool {
         std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c")
@@ -989,6 +1027,38 @@ mod tests {
 
         let got = unsafe { dot_f16_bytes_avx2(&raw, &x) };
         let want = crate::scalar::dot_f16_bytes(&raw, &x);
+        assert!(
+            (got - want).abs() <= 1e-4 * abs_sum.max(1.0),
+            "got={got} want={want} abs_sum={abs_sum}"
+        );
+    }
+
+    #[test]
+    fn dot_bf16_bytes_avx2_matches_scalar() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        // 1003 is deliberately not a multiple of 8 so the scalar tail runs.
+        let n = 1003usize;
+        let mut raw = Vec::with_capacity(n * 2);
+        let mut x = Vec::with_capacity(n);
+        let mut seed = 0x9e37_79b9_u64;
+        let mut abs_sum = 0.0f32;
+        for i in 0..n {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let w = ((seed >> 40) as f32 / 8_388_608.0) - 1.0;
+            let b = f32_to_bf16(w);
+            let back = bf16_to_f32(b);
+            raw.extend_from_slice(&b.to_le_bytes());
+            let xv = ((i % 17) as f32 - 8.0) * 0.031_25;
+            x.push(xv);
+            abs_sum += back.abs() * xv.abs();
+        }
+
+        let got = unsafe { dot_bf16_bytes_avx2(&raw, &x) };
+        let want = crate::scalar::dot_bf16_bytes(&raw, &x);
         assert!(
             (got - want).abs() <= 1e-4 * abs_sum.max(1.0),
             "got={got} want={want} abs_sum={abs_sum}"
