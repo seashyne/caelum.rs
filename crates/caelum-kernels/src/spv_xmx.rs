@@ -465,6 +465,23 @@ impl Spv {
     }
 }
 
+/// Total workgroup shared-memory bytes a ping-pong XMX kernel needs for `cfg`.
+///
+/// Two slices of `sh_A`/`sh_B` (f16) plus the f32 `sh_C` output staging tile. Callers must
+/// compare this against the adapter's `max_compute_workgroup_storage_size` and fall back to
+/// the single-buffered (`dbuf = false`) kernel when it does not fit.
+pub fn slm_bytes(cfg: XmxTileCfg, b_col_major: bool) -> u32 {
+    let k_stride_a = cfg.k_tile + 8;
+    let k_stride_b = if b_col_major { cfg.k_tile + 8 } else { cfg.n_tile + 8 };
+    let a_buf = cfg.m_tile * k_stride_a;
+    let b_buf = if b_col_major {
+        cfg.n_tile * k_stride_b
+    } else {
+        cfg.k_tile * k_stride_b
+    };
+    (a_buf + b_buf) * 4 + cfg.m_tile * cfg.n_tile * 4
+}
+
 /// Shared descriptor + storage + builtin setup matching `bgl_matmul`.
 #[allow(dead_code)]
 struct MatmulIo {
@@ -497,6 +514,10 @@ struct MatmulIo {
 
     k_stride_a: u32,
     k_stride_b: u32,
+    /// Elements in ONE A SLM slice (`m_tile * k_stride_a`); the ping-pong buffer is 2x this.
+    a_buf_len: u32,
+    /// Elements in ONE B SLM slice (`n_tile` or `k_tile` times `k_stride_b`).
+    b_buf_len: u32,
 }
 
 fn setup_matmul_io(
@@ -508,6 +529,7 @@ fn setup_matmul_io(
     var_lid: u32,
     var_wid: u32,
     b_col_major: bool,
+    dbuf: bool,
 ) -> MatmulIo {
     let var_w = s.id();
     let var_x = s.id();
@@ -549,17 +571,26 @@ fn setup_matmul_io(
 
     let k_stride_a = cfg.k_tile + 8;
     let k_stride_b = if b_col_major { cfg.k_tile + 8 } else { cfg.n_tile + 8 };
-    let sh_a_len = cfg.m_tile * k_stride_a;
-    let sh_b_len = if b_col_major {
+    let a_buf_len = cfg.m_tile * k_stride_a;
+    let b_buf_len = if b_col_major {
         cfg.n_tile * k_stride_b
     } else {
         cfg.k_tile * k_stride_b
     };
+    // Ping-pong: two slices of A and B so the next K tile can be loaded/dequantized
+    // while the current one is being multiplied. Only pay the doubled shared memory
+    // when the loop actually uses it — declaring 2x on the single-buffered kernel
+    // halves occupancy and costs ~2x throughput.
+    let n_slices = if dbuf { 2 } else { 1 };
+    let sh_a_len = a_buf_len * n_slices;
+    let sh_b_len = b_buf_len * n_slices;
     let sh_c_len = cfg.m_tile * cfg.n_tile;
 
     let c_sh_a = s.u32_c(sh_a_len);
     let c_sh_b = s.u32_c(sh_b_len);
     let c_sh_c = s.u32_c(sh_c_len);
+    let c_a_buf = s.u32_c(a_buf_len);
+    let c_b_buf = s.u32_c(b_buf_len);
 
     let tp_in_v3u32 = s.id();
     let tp_ssbo_bu32 = s.id();
@@ -693,13 +724,26 @@ fn setup_matmul_io(
         sg_n_off,
         k_stride_a,
         k_stride_b,
+        a_buf_len: c_a_buf,
+        b_buf_len: c_b_buf,
     }
 }
 
 /// Emit `sh_A[m * k_stride_a + kk] = f16(X[b, k + kk])` cooperatively across all WG threads.
-fn emit_load_x_to_sh_a(s: &mut Spv, io: &MatmulIo, cfg: XmxTileCfg, k: u32) {
+fn emit_load_x_to_sh_a(
+    s: &mut Spv,
+    io: &MatmulIo,
+    cfg: XmxTileCfg,
+    k: u32,
+    buf_off: Option<u32>,
+) {
     let wg_size = cfg.wg_size();
     let total = cfg.m_tile * cfg.k_tile;
+    assert_eq!(
+        total % wg_size,
+        0,
+        "XMX A-tile load must divide evenly: m_tile*k_tile={total} wg_size={wg_size}"
+    );
     let iters = total / wg_size;
     let k_shift = cfg.k_tile.trailing_zeros();
     let k_mask = cfg.k_tile - 1;
@@ -733,7 +777,11 @@ fn emit_load_x_to_sh_a(s: &mut Spv, io: &MatmulIo, cfg: XmxTileCfg, k: u32) {
         let v_f16 = s.select(s.t_f16, valid, x_f16, s.f16_zero);
 
         let m_off = s.umul(m, c_kstride_a);
-        let sh_idx = s.uadd(m_off, kk);
+        let sh_idx0 = s.uadd(m_off, kk);
+        let sh_idx = match buf_off {
+            Some(off) => s.uadd(sh_idx0, off),
+            None => sh_idx0,
+        };
         let psh = s.access(io.tp_wg_f16, io.var_sh_a, &[sh_idx]);
         s.store(psh, v_f16);
     }
@@ -746,6 +794,8 @@ fn emit_xmx_k_substeps(
     cfg: XmxTileCfg,
     accs: &mut [u32],
     b_col_major: bool,
+    a_off: Option<u32>,
+    b_off: Option<u32>,
 ) {
     let acc_m = cfg.acc_m() as usize;
     let acc_n = cfg.acc_n() as usize;
@@ -766,7 +816,11 @@ fn emit_xmx_k_substeps(
                 s.uadd(io.sg_m_off, c_am)
             };
             let a_base = s.umul(m_off, c_stride_a);
-            let a_idx = s.uadd(a_base, kk);
+            let a_idx0 = s.uadd(a_base, kk);
+            let a_idx = match a_off {
+                Some(off) => s.uadd(a_idx0, off),
+                None => a_idx0,
+            };
             let pa = s.access(io.tp_wg_f16, io.var_sh_a, &[a_idx]);
             let ma = s.id();
             Spv::inst(&mut s.fns, op::COOPERATIVE_MATRIX_LOAD_KHR, &[s.t_coop_a, ma, pa, c_layout_a, c_stride_a]);
@@ -779,12 +833,16 @@ fn emit_xmx_k_substeps(
                 let c_an = s.u32_c((an as u32) * 16);
                 s.uadd(io.sg_n_off, c_an)
             };
-            let b_idx = if b_col_major {
+            let b_idx0 = if b_col_major {
                 let b_base = s.umul(n_off, c_stride_b);
                 s.uadd(b_base, kk)
             } else {
                 let b_base = s.umul(kk, c_stride_b);
                 s.uadd(b_base, n_off)
+            };
+            let b_idx = match b_off {
+                Some(off) => s.uadd(b_idx0, off),
+                None => b_idx0,
             };
             let pb = s.access(io.tp_wg_f16, io.var_sh_b, &[b_idx]);
             let mb = s.id();
@@ -893,12 +951,17 @@ fn emit_store_sh_b(
     k_local: u32,
     n_base_or_idx: u32,
     val_f16: u32,
+    buf_off: Option<u32>,
 ) {
-    let sh_idx = if b_col_major {
+    let sh_idx0 = if b_col_major {
         s.uadd(n_base_or_idx, k_local)
     } else {
         let row_k = s.umul(k_local, c_kstride_b);
         s.uadd(row_k, n_base_or_idx)
+    };
+    let sh_idx = match buf_off {
+        Some(off) => s.uadd(sh_idx0, off),
+        None => sh_idx0,
     };
     let p = s.access(io.tp_wg_f16, io.var_sh_b, &[sh_idx]);
     s.store(p, val_f16);
@@ -910,14 +973,19 @@ fn emit_xmx_gemm_loop<F>(
     cfg: XmxTileCfg,
     w_is_f32: bool,
     b_col_major: bool,
+    dbuf: bool,
     mut emit_b_tile: F,
 ) -> Vec<u32>
 where
-    F: FnMut(&mut Spv, &MatmulIo, u32),
+    F: FnMut(&mut Spv, &MatmulIo, u32, Option<u32>),
 {
+    assert!(
+        !dbuf || cfg.k_tile.is_power_of_two(),
+        "ping-pong buffer parity needs a power-of-two k_tile"
+    );
     let wg_size = cfg.wg_size();
     let (mut s, main_fn, t_fn, var_lid, var_wid) = Spv::new_xmx(wg_size);
-    let io = setup_matmul_io(&mut s, cfg, w_is_f32, main_fn, t_fn, var_lid, var_wid, b_col_major);
+    let io = setup_matmul_io(&mut s, cfg, w_is_f32, main_fn, t_fn, var_lid, var_wid, b_col_major, dbuf);
 
     let c_ktile = s.u32_c(cfg.k_tile);
     let n_accs = (cfg.acc_m() * cfg.acc_n()) as usize;
@@ -925,6 +993,13 @@ where
     let preheader_lbl = s.id();
     Spv::inst(&mut s.fns, op::BRANCH, &[preheader_lbl]);
     s.emit_label(preheader_lbl);
+
+    if dbuf {
+        // Prime slice 0 so the steady-state loop only has to prefetch slice 1.
+        emit_load_x_to_sh_a(&mut s, &io, cfg, io.c_0, None);
+        emit_b_tile(&mut s, &io, io.c_0, None);
+        s.wg_barrier(io.c_scope_wg, io.c_sem_wg);
+    }
 
     let header_lbl = s.id();
     let body_lbl = s.id();
@@ -952,13 +1027,47 @@ where
     Spv::inst(&mut s.fns, op::BRANCH_CONDITIONAL, &[cond, body_lbl, merge_lbl]);
 
     s.emit_label(body_lbl);
-    emit_load_x_to_sh_a(&mut s, &io, cfg, k_phi);
-    emit_b_tile(&mut s, &io, k_phi);
-    s.wg_barrier(io.c_scope_wg, io.c_sem_wg);
+    let mut cur_accs;
+    if dbuf {
+        // Prefetch tile `k + k_tile` into the other slice, then multiply tile `k` from
+        // the current one. No barrier between them: the ALU/DRAM work of the prefetch
+        // and the XMX work of the MMA are independent and overlap in hardware.
+        let c_1 = s.u32_c(1);
+        let c_lg_ktile = s.u32_c(cfg.k_tile.trailing_zeros());
+        let k_pref = s.uadd(k_phi, c_ktile);
+        let kt_idx = s.shr(k_phi, c_lg_ktile);
+        let parity = s.and(kt_idx, c_1);
+        let parity_next = s.usub(c_1, parity);
+        let a_off_cur = s.umul(parity, io.a_buf_len);
+        let b_off_cur = s.umul(parity, io.b_buf_len);
+        let a_off_next = s.umul(parity_next, io.a_buf_len);
+        let b_off_next = s.umul(parity_next, io.b_buf_len);
 
-    let mut cur_accs = acc_phis.clone();
-    emit_xmx_k_substeps(&mut s, &io, cfg, &mut cur_accs, b_col_major);
-    s.wg_barrier(io.c_scope_wg, io.c_sem_wg);
+        emit_load_x_to_sh_a(&mut s, &io, cfg, k_pref, Some(a_off_next));
+        emit_b_tile(&mut s, &io, k_pref, Some(b_off_next));
+
+        cur_accs = acc_phis.clone();
+        emit_xmx_k_substeps(
+            &mut s,
+            &io,
+            cfg,
+            &mut cur_accs,
+            b_col_major,
+            Some(a_off_cur),
+            Some(b_off_cur),
+        );
+        // One barrier orders both directions: the prefetch writes must be visible to the
+        // next iteration's MMA, and this iteration's MMA reads must finish before the next
+        // prefetch overwrites the slice.
+        s.wg_barrier(io.c_scope_wg, io.c_sem_wg);
+    } else {
+        emit_load_x_to_sh_a(&mut s, &io, cfg, k_phi, None);
+        emit_b_tile(&mut s, &io, k_phi, None);
+        s.wg_barrier(io.c_scope_wg, io.c_sem_wg);
+        cur_accs = acc_phis.clone();
+        emit_xmx_k_substeps(&mut s, &io, cfg, &mut cur_accs, b_col_major, None, None);
+        s.wg_barrier(io.c_scope_wg, io.c_sem_wg);
+    }
     Spv::inst(&mut s.fns, op::BRANCH, &[cont_lbl]);
 
     s.emit_label(cont_lbl);
@@ -984,20 +1093,25 @@ where
 /// Generate a SPIR-V 1.5 Intel XMX (`8x16x16`) **`Q4_K × F32` GEMM** shader (`k_tile = 64` or `128`).
 ///
 /// Dispatch grid: `wg_x = rows.div_ceil(cfg.n_tile)`, `wg_y = batch.div_ceil(cfg.m_tile)`, `wg_z = 1`.
-pub fn spirv_xmx_q4_k(cfg: XmxTileCfg, b_col_major: bool) -> Vec<u32> {
-    spirv_xmx_q4_or_q5_k(cfg, b_col_major, false)
+pub fn spirv_xmx_q4_k(cfg: XmxTileCfg, b_col_major: bool, dbuf: bool) -> Vec<u32> {
+    spirv_xmx_q4_or_q5_k(cfg, b_col_major, false, dbuf)
 }
 
 /// Generate a SPIR-V 1.5 Intel XMX (`8x16x16`) **`Q5_K × F32` GEMM** shader (`k_tile = 64` or `128`).
 ///
 /// Dispatch grid: `wg_x = rows.div_ceil(cfg.n_tile)`, `wg_y = batch.div_ceil(cfg.m_tile)`, `wg_z = 1`.
-pub fn spirv_xmx_q5_k(cfg: XmxTileCfg, b_col_major: bool) -> Vec<u32> {
-    spirv_xmx_q4_or_q5_k(cfg, b_col_major, true)
+pub fn spirv_xmx_q5_k(cfg: XmxTileCfg, b_col_major: bool, dbuf: bool) -> Vec<u32> {
+    spirv_xmx_q4_or_q5_k(cfg, b_col_major, true, dbuf)
 }
 
-fn spirv_xmx_q4_or_q5_k(cfg: XmxTileCfg, b_col_major: bool, is_q5k: bool) -> Vec<u32> {
+fn spirv_xmx_q4_or_q5_k(
+    cfg: XmxTileCfg,
+    b_col_major: bool,
+    is_q5k: bool,
+    dbuf: bool,
+) -> Vec<u32> {
     assert!(cfg.k_tile == 64 || cfg.k_tile == 128, "Q4_K/Q5_K XMX expects k_tile = 64 or 128");
-    emit_xmx_gemm_loop(cfg, false, b_col_major, |s, io, k_phi| {
+    emit_xmx_gemm_loop(cfg, false, b_col_major, dbuf, |s, io, k_phi, buf_off| {
         let wg_size = cfg.wg_size();
         let c_8 = s.u32_c(8);
         let nb = s.shr(io.p_cols, c_8);
@@ -1016,11 +1130,23 @@ fn spirv_xmx_q4_or_q5_k(cfg: XmxTileCfg, b_col_major: bool, is_q5k: bool) -> Vec
         let c_kstride_b = s.u32_c(io.k_stride_b);
         let row_blk_stride = s.umul(nb, c_blk_u32);
 
-        let blk_idx = s.shr(k_phi, c_8);
-        let k_div64 = s.shr(k_phi, c_6);
+        // The ping-pong prefetch reads one tile past the end of K. Clamp the weight block
+        // index to block 0 there so the speculative tile never leaves the buffer; the MMA
+        // for that tile never runs, so the value is irrelevant.
+        let in_k_tile = s.ult(k_phi, io.p_cols);
+        let k_w = s.select(s.t_u32, in_k_tile, k_phi, io.c_0);
+        let blk_idx = s.shr(k_w, c_8);
+        let k_div64 = s.shr(k_w, c_6);
         let base_chunk = s.and(k_div64, c_3);
         let is_k128 = cfg.k_tile == 128;
 
+        assert_eq!(
+            (cfg.n_tile * 8) % wg_size,
+            0,
+            "XMX weight loop must divide evenly: n_tile*8={} wg_size={}",
+            cfg.n_tile * 8,
+            wg_size
+        );
         let w_iters = (cfg.n_tile * 8) / wg_size;
         for it in 0..w_iters {
             let u_idx = if it == 0 {
@@ -1166,8 +1292,8 @@ fn spirv_xmx_q4_or_q5_k(cfg: XmxTileCfg, b_col_major: bool, is_q5k: bool) -> Vec
                     let c_b = s.u32_c(ch_k_off + b_byte);
                     let k_lo = s.uadd(k_u_base, c_b);
                     let k_hi = s.uadd(k_lo, c_32);
-                    emit_store_sh_b(s, io, b_col_major, c_kstride_b, k_lo, n_base, v_lo);
-                    emit_store_sh_b(s, io, b_col_major, c_kstride_b, k_hi, n_base, v_hi);
+                    emit_store_sh_b(s, io, b_col_major, c_kstride_b, k_lo, n_base, v_lo, buf_off);
+                    emit_store_sh_b(s, io, b_col_major, c_kstride_b, k_hi, n_base, v_hi, buf_off);
                 }
             }
         }
@@ -1175,9 +1301,9 @@ fn spirv_xmx_q4_or_q5_k(cfg: XmxTileCfg, b_col_major: bool, is_q5k: bool) -> Vec
 }
 
 /// Generate a SPIR-V 1.5 Intel XMX (`8x16x16`) **4-byte-aligned `Q6_K × F32` GEMM** (`k_tile = 128`).
-pub fn spirv_xmx_q6_k(cfg: XmxTileCfg, b_col_major: bool) -> Vec<u32> {
+pub fn spirv_xmx_q6_k(cfg: XmxTileCfg, b_col_major: bool, dbuf: bool) -> Vec<u32> {
     assert_eq!(cfg.k_tile, 128, "Q6_K XMX expects k_tile = 128 (one Q6_K half-block)");
-    emit_xmx_gemm_loop(cfg, false, b_col_major, |s, io, k_phi| {
+    emit_xmx_gemm_loop(cfg, false, b_col_major, dbuf, |s, io, k_phi, buf_off| {
         let wg_size = cfg.wg_size();
         let c_1 = s.u32_c(1);
         let c_2 = s.u32_c(2);
@@ -1199,8 +1325,10 @@ pub fn spirv_xmx_q6_k(cfg: XmxTileCfg, b_col_major: bool) -> Vec<u32> {
 
         let nb = s.shr(io.p_cols, c_8);
         let row_blk_stride = s.umul(nb, c_53);
-        let blk_idx = s.shr(k_phi, c_8);
-        let k_div128 = s.shr(k_phi, c_7);
+        let in_k_tile = s.ult(k_phi, io.p_cols);
+        let k_w = s.select(s.t_u32, in_k_tile, k_phi, io.c_0);
+        let blk_idx = s.shr(k_w, c_8);
+        let k_div128 = s.shr(k_w, c_7);
         let half = s.and(k_div128, c_1);
 
         let ql_half_off = s.shl(half, c_4); // half * 16
@@ -1209,6 +1337,13 @@ pub fn spirv_xmx_q6_k(cfg: XmxTileCfg, b_col_major: bool) -> Vec<u32> {
         let sc_half_off = s.shl(half, c_1); // half * 2
         let sc_base_blk = s.uadd(c_48, sc_half_off);
 
+        assert_eq!(
+            (cfg.n_tile * 8) % wg_size,
+            0,
+            "XMX weight loop must divide evenly: n_tile*8={} wg_size={}",
+            cfg.n_tile * 8,
+            wg_size
+        );
         let w_iters = (cfg.n_tile * 8) / wg_size;
         for it in 0..w_iters {
             let u_idx = if it == 0 {
@@ -1312,7 +1447,7 @@ pub fn spirv_xmx_q6_k(cfg: XmxTileCfg, b_col_major: bool) -> Vec<u32> {
                     let w_f32 = s.fmul(ds, q6_f);
                     let w_f16 = s.f32_to_f16(w_f32);
                     let w_sel = s.select(s.t_f16, in_r, w_f16, s.f16_zero);
-                    emit_store_sh_b(s, io, b_col_major, c_kstride_b, k_off, n_base, w_sel);
+                    emit_store_sh_b(s, io, b_col_major, c_kstride_b, k_off, n_base, w_sel, buf_off);
                 }
             }
         }
@@ -1320,9 +1455,9 @@ pub fn spirv_xmx_q6_k(cfg: XmxTileCfg, b_col_major: bool) -> Vec<u32> {
 }
 
 /// Generate a SPIR-V 1.5 Intel XMX (`8x16x16`) **`F16 × F32` GEMM** (`k_tile = 64`).
-pub fn spirv_xmx_f16(cfg: XmxTileCfg, b_col_major: bool) -> Vec<u32> {
+pub fn spirv_xmx_f16(cfg: XmxTileCfg, b_col_major: bool, dbuf: bool) -> Vec<u32> {
     assert_eq!(cfg.k_tile, 64, "F16 XMX expects k_tile = 64");
-    emit_xmx_gemm_loop(cfg, false, b_col_major, |s, io, k_phi| {
+    emit_xmx_gemm_loop(cfg, false, b_col_major, dbuf, |s, io, k_phi, buf_off| {
         let wg_size = cfg.wg_size();
         let c_1 = s.u32_c(1);
         let c_5 = s.u32_c(5);
@@ -1332,6 +1467,11 @@ pub fn spirv_xmx_f16(cfg: XmxTileCfg, b_col_major: bool) -> Vec<u32> {
         let half_cols = s.shr(io.p_cols, c_1);
         let k_half = s.shr(k_phi, c_1);
         let total_u32 = cfg.n_tile * 32; // 32 u32s = 64 f16s per row
+        assert_eq!(
+            total_u32 % wg_size,
+            0,
+            "XMX F16 weight loop must divide evenly: n_tile*32={total_u32} wg_size={wg_size}"
+        );
         let w_iters = total_u32 / wg_size;
 
         for it in 0..w_iters {
@@ -1371,22 +1511,27 @@ pub fn spirv_xmx_f16(cfg: XmxTileCfg, b_col_major: bool) -> Vec<u32> {
             let v0 = s.select(s.t_f16, valid_lo, f0, s.f16_zero);
             let v1 = s.select(s.t_f16, valid_hi, f1, s.f16_zero);
             let n_base = if b_col_major { s.umul(n, c_kstride_b) } else { n };
-            emit_store_sh_b(s, io, b_col_major, c_kstride_b, k_lo, n_base, v0);
-            emit_store_sh_b(s, io, b_col_major, c_kstride_b, k_hi, n_base, v1);
+            emit_store_sh_b(s, io, b_col_major, c_kstride_b, k_lo, n_base, v0, buf_off);
+            emit_store_sh_b(s, io, b_col_major, c_kstride_b, k_hi, n_base, v1, buf_off);
         }
     })
 }
 
 /// Generate a SPIR-V 1.5 Intel XMX (`8x16x16`) **`F32 × F32` GEMM** (`k_tile = 64`).
-pub fn spirv_xmx_f32(cfg: XmxTileCfg, b_col_major: bool) -> Vec<u32> {
+pub fn spirv_xmx_f32(cfg: XmxTileCfg, b_col_major: bool, dbuf: bool) -> Vec<u32> {
     let wg_size = cfg.wg_size();
     let k_shift = cfg.k_tile.trailing_zeros();
     let k_mask = cfg.k_tile - 1;
-    emit_xmx_gemm_loop(cfg, true, b_col_major, |s, io, k_phi| {
+    emit_xmx_gemm_loop(cfg, true, b_col_major, dbuf, |s, io, k_phi, buf_off| {
         let c_k_shift = s.u32_c(k_shift);
         let c_k_mask = s.u32_c(k_mask);
         let c_kstride_b = s.u32_c(io.k_stride_b);
         let total = cfg.n_tile * cfg.k_tile;
+        assert_eq!(
+            total % wg_size,
+            0,
+            "XMX F32 weight loop must divide evenly: n_tile*k_tile={total} wg_size={wg_size}"
+        );
         let w_iters = total / wg_size;
 
         for it in 0..w_iters {
@@ -1413,7 +1558,7 @@ pub fn spirv_xmx_f32(cfg: XmxTileCfg, b_col_major: bool) -> Vec<u32> {
             let wf = s.f32_to_f16(wf32);
             let vs = s.select(s.t_f16, valid, wf, s.f16_zero);
             let n_base = if b_col_major { s.umul(n, c_kstride_b) } else { n };
-            emit_store_sh_b(s, io, b_col_major, c_kstride_b, kk, n_base, vs);
+            emit_store_sh_b(s, io, b_col_major, c_kstride_b, kk, n_base, vs, buf_off);
         }
     })
 }
@@ -1591,15 +1736,28 @@ mod tests {
         if !ctx.has_xmx {
             return;
         }
-        // Verify non-aligned shapes across all XMX dtypes & tile configs against WGSL reference
+        // Verify non-aligned shapes across all XMX dtypes & tile configs against WGSL reference.
+        // Each row carries its own `dbuf` flag so single- and double-buffered K loops are
+        // both covered; the odd `cols` values exercise the tail tile where the speculative
+        // prefetch of the dbuf loop reads past `p_cols`.
         for (label, dtype, spv, cfg, rows, cols, batch) in [
-            ("Q4_K M8N32K128 ", DType::Q4_K, spirv_xmx_q4_k(CFG_M8_N32_K128, true), CFG_M8_N32_K128, 73, 512, 7),
-            ("Q4_K M16N32K64 ", DType::Q4_K, spirv_xmx_q4_k(CFG_M16_N32_K64, true), CFG_M16_N32_K64, 73, 512, 13),
-            ("Q4_K M32N64K64 ", DType::Q4_K, spirv_xmx_q4_k(CFG_M32_N64_K64, true), CFG_M32_N64_K64, 73, 512, 21),
-            ("Q5_K M16N32K128", DType::Q5_K, spirv_xmx_q5_k(CFG_M16_N32_K128, true), CFG_M16_N32_K128, 73, 512, 13),
-            ("Q6_K M16N32K128", DType::Q6_K, spirv_xmx_q6_k(CFG_M16_N32_K128, true), CFG_M16_N32_K128, 73, 512, 13),
-            ("F16  M16N32K64 ", DType::F16, spirv_xmx_f16(CFG_M16_N32_K64, true), CFG_M16_N32_K64, 73, 128, 13),
-            ("F32  M16N32K64 ", DType::F32, spirv_xmx_f32(CFG_M16_N32_K64, true), CFG_M16_N32_K64, 73, 112, 13),
+            ("Q4_K M8N32K128     ", DType::Q4_K, spirv_xmx_q4_k(CFG_M8_N32_K128, true, false), CFG_M8_N32_K128, 73, 512, 7),
+            ("Q4_K M8N32K128 dbuf", DType::Q4_K, spirv_xmx_q4_k(CFG_M8_N32_K128, true, true), CFG_M8_N32_K128, 73, 512, 7),
+            ("Q4_K M16N32K64     ", DType::Q4_K, spirv_xmx_q4_k(CFG_M16_N32_K64, true, false), CFG_M16_N32_K64, 73, 512, 13),
+            ("Q4_K M16N32K64 dbuf", DType::Q4_K, spirv_xmx_q4_k(CFG_M16_N32_K64, true, true), CFG_M16_N32_K64, 73, 512, 13),
+            ("Q4_K M32N64K64     ", DType::Q4_K, spirv_xmx_q4_k(CFG_M32_N64_K64, true, false), CFG_M32_N64_K64, 73, 512, 21),
+            ("Q4_K M32N64K64 dbuf", DType::Q4_K, spirv_xmx_q4_k(CFG_M32_N64_K64, true, true), CFG_M32_N64_K64, 73, 512, 21),
+            // Realistic prefill shape: the last K tile's speculative prefetch reads past
+            // `p_cols`, which must be clamped rather than fault.
+            ("Q4_K M8N32K128 tall", DType::Q4_K, spirv_xmx_q4_k(CFG_M8_N32_K128, true, true), CFG_M8_N32_K128, 11008, 512, 256),
+            ("Q5_K M16N32K128    ", DType::Q5_K, spirv_xmx_q5_k(CFG_M16_N32_K128, true, false), CFG_M16_N32_K128, 73, 512, 13),
+            ("Q5_K M16N32K128 dbuf", DType::Q5_K, spirv_xmx_q5_k(CFG_M16_N32_K128, true, true), CFG_M16_N32_K128, 73, 512, 13),
+            ("Q6_K M16N32K128    ", DType::Q6_K, spirv_xmx_q6_k(CFG_M16_N32_K128, true, false), CFG_M16_N32_K128, 73, 512, 13),
+            ("Q6_K M16N32K128 dbuf", DType::Q6_K, spirv_xmx_q6_k(CFG_M16_N32_K128, true, true), CFG_M16_N32_K128, 73, 512, 13),
+            ("F16  M16N32K64     ", DType::F16, spirv_xmx_f16(CFG_M16_N32_K64, true, false), CFG_M16_N32_K64, 73, 128, 13),
+            ("F16  M16N32K64 dbuf", DType::F16, spirv_xmx_f16(CFG_M16_N32_K64, true, true), CFG_M16_N32_K64, 73, 128, 13),
+            ("F32  M16N32K64     ", DType::F32, spirv_xmx_f32(CFG_M16_N32_K64, true, false), CFG_M16_N32_K64, 73, 112, 13),
+            ("F32  M16N32K64 dbuf", DType::F32, spirv_xmx_f32(CFG_M16_N32_K64, true, true), CFG_M16_N32_K64, 73, 112, 13),
         ] {
             let (_, rel) = run_xmx_shader_test(&ctx, dtype, spv, cfg, rows, cols, batch, 1);
             assert!(rel < 2e-3, "XMX {label} parity mismatch rel={rel}");

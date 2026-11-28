@@ -244,7 +244,8 @@ impl GpuContext {
         }))
         .map_err(|e| CaelumError::Runtime(format!("failed to create wgpu device: {e}")))?;
 
-        let pipelines = build_pipelines(&device, use_subgroups, has_xmx);
+        let max_slm = req_limits.max_compute_workgroup_storage_size;
+        let pipelines = build_pipelines(&device, use_subgroups, has_xmx, max_slm);
 
         Ok(Self {
             device: Arc::new(device),
@@ -1128,7 +1129,21 @@ fn compile_spirv_pipeline(
     })
 }
 
-fn build_pipelines(device: &wgpu::Device, use_subgroups: bool, has_xmx: bool) -> GpuPipelines {
+fn build_pipelines(
+    device: &wgpu::Device,
+    use_subgroups: bool,
+    has_xmx: bool,
+    max_slm: u32,
+) -> GpuPipelines {
+    // Ping-pong (double-buffered) K loops overlap weight dequantization with XMX, but they
+    // double the A/B shared memory, which halves workgroup occupancy. Measured on Arc B580:
+    // the single-buffered kernel keeps 2 WGs resident per Xe-core and hides the barrier stall
+    // through occupancy instead, so ping-pong is ~2.2x *slower* on every tile config. It stays
+    // available as an opt-in for devices with much larger per-SM shared memory.
+    let dbuf_enabled = std::env::var("CAELUM_XMX_DBUF").ok().as_deref() == Some("1");
+    let dbuf_for = |cfg: crate::spv_xmx::XmxTileCfg| {
+        dbuf_enabled && crate::spv_xmx::slm_bytes(cfg, true) <= max_slm
+    };
     let bgl_matmul = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("bgl-matmul"),
         entries: &[
@@ -1294,15 +1309,15 @@ fn build_pipelines(device: &wgpu::Device, use_subgroups: bool, has_xmx: bool) ->
             compile_spirv_pipeline(device, label, spv, cfg.wg_size(), &bgl_matmul)
         };
         Some(XmxPipelines {
-            q4_k_m8: spv_comp("xmx_q4k_m8", spirv_xmx_q4_k(CFG_M8_N32_K128, true), CFG_M8_N32_K128),
-            q4_k_m16: spv_comp("xmx_q4k_m16", spirv_xmx_q4_k(CFG_M16_N32_K64, true), CFG_M16_N32_K64),
-            q4_k_m32: spv_comp("xmx_q4k_m32", spirv_xmx_q4_k(CFG_M32_N64_K64, true), CFG_M32_N64_K64),
-            q5_k_m8: spv_comp("xmx_q5k_m8", spirv_xmx_q5_k(CFG_M8_N32_K128, true), CFG_M8_N32_K128),
-            q5_k_m16: spv_comp("xmx_q5k_m16", spirv_xmx_q5_k(CFG_M16_N32_K128, true), CFG_M16_N32_K128),
-            q6_k_m8: spv_comp("xmx_q6k_m8", spirv_xmx_q6_k(CFG_M8_N32_K128, true), CFG_M8_N32_K128),
-            q6_k_m16: spv_comp("xmx_q6k_m16", spirv_xmx_q6_k(CFG_M16_N32_K128, true), CFG_M16_N32_K128),
-            f16_m16: spv_comp("xmx_f16_m16", spirv_xmx_f16(CFG_M16_N32_K64, true), CFG_M16_N32_K64),
-            f32_m16: spv_comp("xmx_f32_m16", spirv_xmx_f32(CFG_M16_N32_K64, true), CFG_M16_N32_K64),
+            q4_k_m8: spv_comp("xmx_q4k_m8", spirv_xmx_q4_k(CFG_M8_N32_K128, true, dbuf_for(CFG_M8_N32_K128)), CFG_M8_N32_K128),
+            q4_k_m16: spv_comp("xmx_q4k_m16", spirv_xmx_q4_k(CFG_M16_N32_K64, true, dbuf_for(CFG_M16_N32_K64)), CFG_M16_N32_K64),
+            q4_k_m32: spv_comp("xmx_q4k_m32", spirv_xmx_q4_k(CFG_M32_N64_K64, true, dbuf_for(CFG_M32_N64_K64)), CFG_M32_N64_K64),
+            q5_k_m8: spv_comp("xmx_q5k_m8", spirv_xmx_q5_k(CFG_M8_N32_K128, true, dbuf_for(CFG_M8_N32_K128)), CFG_M8_N32_K128),
+            q5_k_m16: spv_comp("xmx_q5k_m16", spirv_xmx_q5_k(CFG_M16_N32_K128, true, dbuf_for(CFG_M16_N32_K128)), CFG_M16_N32_K128),
+            q6_k_m8: spv_comp("xmx_q6k_m8", spirv_xmx_q6_k(CFG_M8_N32_K128, true, dbuf_for(CFG_M8_N32_K128)), CFG_M8_N32_K128),
+            q6_k_m16: spv_comp("xmx_q6k_m16", spirv_xmx_q6_k(CFG_M16_N32_K128, true, dbuf_for(CFG_M16_N32_K128)), CFG_M16_N32_K128),
+            f16_m16: spv_comp("xmx_f16_m16", spirv_xmx_f16(CFG_M16_N32_K64, true, dbuf_for(CFG_M16_N32_K64)), CFG_M16_N32_K64),
+            f32_m16: spv_comp("xmx_f32_m16", spirv_xmx_f32(CFG_M16_N32_K64, true, dbuf_for(CFG_M16_N32_K64)), CFG_M16_N32_K64),
         })
     } else {
         None
