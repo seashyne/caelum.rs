@@ -106,7 +106,7 @@ impl UniformArena {
 pub struct XmxPipelines {
     pub q4_k_m8: wgpu::ComputePipeline,
     pub q4_k_m16: wgpu::ComputePipeline,
-    pub q4_k_m32: wgpu::ComputePipeline,
+    pub q4_k_prefill: wgpu::ComputePipeline,
     pub q5_k_m8: wgpu::ComputePipeline,
     pub q5_k_m16: wgpu::ComputePipeline,
     pub q6_k_m8: wgpu::ComputePipeline,
@@ -524,7 +524,7 @@ impl GpuContext {
             let picked: Option<(&wgpu::ComputePipeline, crate::spv_xmx::XmxTileCfg)> = match dtype {
                 DType::Q4_K => {
                     if batch >= 17 {
-                        Some((&xmx.q4_k_m32, crate::spv_xmx::CFG_M32_N64_K64))
+                        Some((&xmx.q4_k_prefill, crate::spv_xmx::CFG_M16_N64_K64))
                     } else if batch >= 9 {
                         Some((&xmx.q4_k_m16, crate::spv_xmx::CFG_M16_N32_K64))
                     } else if batch >= 4 {
@@ -1314,7 +1314,7 @@ fn build_pipelines(
         Some(XmxPipelines {
             q4_k_m8: spv_comp("xmx_q4k_m8", spirv_xmx_q4_k(CFG_M8_N32_K128, true, dbuf_for(CFG_M8_N32_K128)), CFG_M8_N32_K128),
             q4_k_m16: spv_comp("xmx_q4k_m16", spirv_xmx_q4_k(CFG_M16_N32_K64, true, dbuf_for(CFG_M16_N32_K64)), CFG_M16_N32_K64),
-            q4_k_m32: spv_comp("xmx_q4k_m32", spirv_xmx_q4_k(CFG_M32_N64_K64, true, dbuf_for(CFG_M32_N64_K64)), CFG_M32_N64_K64),
+            q4_k_prefill: spv_comp("xmx_q4k_prefill", spirv_xmx_q4_k(CFG_M16_N64_K64, true, dbuf_for(CFG_M16_N64_K64)), CFG_M16_N64_K64),
             q5_k_m8: spv_comp("xmx_q5k_m8", spirv_xmx_q5_k(CFG_M8_N32_K128, true, dbuf_for(CFG_M8_N32_K128)), CFG_M8_N32_K128),
             q5_k_m16: spv_comp("xmx_q5k_m16", spirv_xmx_q5_k(CFG_M16_N32_K128, true, dbuf_for(CFG_M16_N32_K128)), CFG_M16_N32_K128),
             q6_k_m8: spv_comp("xmx_q6k_m8", spirv_xmx_q6_k(CFG_M8_N32_K128, true, dbuf_for(CFG_M8_N32_K128)), CFG_M8_N32_K128),
