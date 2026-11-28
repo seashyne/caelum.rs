@@ -14,8 +14,9 @@ mod tools;
 mod web_assets;
 
 use caelum_core::{
-    dequantize_slice, f32_to_f16, quantize_row_q4_0, quantize_row_q8_0, quantize_row_q8_k,
-    BlockQ4_0, BlockQ8_0, BlockQ8_K, DType, Result, TensorBuf, TensorView, QK_K,
+    dequantize_slice, f32_to_f16, quantize_row_q4_0, quantize_row_q4_k, quantize_row_q8_0,
+    quantize_row_q8_k, BlockQ4_0, BlockQ4_K, BlockQ8_0, BlockQ8_K, DType, Result, TensorBuf,
+    TensorView, QK_K,
 };
 use caelum_gguf::{write_streaming, GgufFile, GgufValue, StreamTensor};
 use caelum_kernels::{Backend, CpuBackend, CpuCaps};
@@ -120,7 +121,7 @@ fn print_usage() {
 USAGE:
   caelum info
   caelum inspect <model.gguf>
-  caelum quantize <in.gguf> <out.gguf> [--type q8_0|q4_0|f16]
+  caelum quantize <in.gguf> <out.gguf> [--type q8_0|q4_0|q4_k|f16]
   caelum run <model.gguf> -p "<prompt>" [OPTIONS]
   caelum chat <model.gguf> [--system "..."] [--kv-q8] [--ctx 4096] [--threads N] [--gpu] [--kv-cache-dir DIR]
   caelum propose <model.gguf> --mode <mode> -p "<prompt>" [--kv-q8] [--threads N] [--max-tokens 512] [--gpu]
@@ -305,7 +306,7 @@ fn cmd_quantize(args: &[String]) -> Result<()> {
             }
             flag if flag.starts_with('-') => {
                 return Err(caelum_core::CaelumError::Runtime(format!(
-                    "unknown quantize option '{flag}' (usage: caelum quantize <in.gguf> <out.gguf> [--type q8_0|q4_0|f16])"
+                    "unknown quantize option '{flag}' (usage: caelum quantize <in.gguf> <out.gguf> [--type q8_0|q4_0|q4_k|f16])"
                 )));
             }
             value => positional.push(value.to_string()),
@@ -317,7 +318,7 @@ fn cmd_quantize(args: &[String]) -> Result<()> {
         [src, dst] => (src.clone(), dst.clone()),
         _ => {
             return Err(caelum_core::CaelumError::Runtime(
-                "usage: caelum quantize <in.gguf> <out.gguf> [--type q8_0|q4_0|f16]".into(),
+                "usage: caelum quantize <in.gguf> <out.gguf> [--type q8_0|q4_0|q4_k|f16]".into(),
             ))
         }
     };
@@ -325,10 +326,11 @@ fn cmd_quantize(args: &[String]) -> Result<()> {
     let target = match type_name.to_ascii_lowercase().as_str() {
         "q8_0" => DType::Q8_0,
         "q4_0" => DType::Q4_0,
+        "q4_k" => DType::Q4_K,
         "f16" => DType::F16,
         other => {
             return Err(caelum_core::CaelumError::Runtime(format!(
-                "unsupported --type '{other}' (expected q8_0, q4_0 or f16)"
+                "unsupported --type '{other}' (expected q8_0, q4_0, q4_k or f16)"
             )))
         }
     };
@@ -471,9 +473,10 @@ fn ggml_file_type_id(dtype: DType) -> u32 {
         DType::F16 => 1,
         DType::Q4_0 => 2,
         DType::Q8_0 => 7,
-        // K-quants are not producible by this encoder yet; report the closest ftype.
+        // "mostly Q4_K" is the closest ftype for an all-Q4_K file; Q4_K_M (15) also mixes Q6_K.
+        DType::Q4_K => 14,
         DType::Q4_1 => 3,
-        DType::Q4_K | DType::Q5_K | DType::Q6_K | DType::BF16 => 0,
+        DType::Q5_K | DType::Q6_K | DType::BF16 => 0,
     }
 }
 
@@ -496,6 +499,19 @@ fn requantize_tensor(view: &TensorView<'_>, ggml_dims: &[usize], target: DType) 
     };
     let mut q4_blocks = if target == DType::Q4_0 {
         vec![BlockQ4_0 { d: 0, qs: [0; 16] }; n_blocks]
+    } else {
+        Vec::new()
+    };
+    let mut q4k_blocks = if target == DType::Q4_K {
+        vec![
+            BlockQ4_K {
+                d: 0,
+                dmin: 0,
+                scales: [0; 12],
+                qs: [0; 128],
+            };
+            n_blocks
+        ]
     } else {
         Vec::new()
     };
@@ -523,6 +539,15 @@ fn requantize_tensor(view: &TensorView<'_>, ggml_dims: &[usize], target: DType) 
             DType::F16 => {
                 for &v in &row_f32 {
                     out.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+                }
+            }
+            DType::Q4_K => {
+                quantize_row_q4_k(&row_f32, &mut q4k_blocks);
+                for b in &q4k_blocks {
+                    out.extend_from_slice(&b.d.to_le_bytes());
+                    out.extend_from_slice(&b.dmin.to_le_bytes());
+                    out.extend_from_slice(&b.scales);
+                    out.extend_from_slice(&b.qs);
                 }
             }
             _ => unreachable!("quantize target validated by the caller"),

@@ -178,6 +178,125 @@ pub fn quantize_row_q4_0(src: &[f32], dst: &mut [BlockQ4_0]) {
     }
 }
 
+/// Quantizes an `f32` row (multiple of 256) into `Q4_K` super-blocks (GGML `Q4_K_M` weights).
+///
+/// Each 256-element super-block is split into eight 32-element sub-blocks, each with its own
+/// 6-bit scale and 6-bit minimum. Per sub-block the scale is refined with a few least-squares
+/// passes (as `make_qkx1_quants` does) before the final quants are emitted with the *stored*
+/// scale, so the decoder reconstructs what the encoder actually measured.
+pub fn quantize_row_q4_k(src: &[f32], dst: &mut [BlockQ4_K]) {
+    debug_assert_eq!(src.len(), dst.len() * QK_K);
+    for (block, chunk) in dst.iter_mut().zip(src.as_chunks::<QK_K>().0) {
+        let mut scales = [0.0f32; 8];
+        let mut mins = [0.0f32; 8];
+        let mut quants = [0u8; QK_K];
+
+        for j in 0..8 {
+            let sub = &chunk[j * 32..(j + 1) * 32];
+            let (scale, min) = q4_k_sub_block_scale(sub, &mut quants[j * 32..(j + 1) * 32]);
+            scales[j] = scale;
+            mins[j] = min;
+        }
+
+        let max_scale = scales.iter().copied().fold(0.0f32, f32::max);
+        let max_min = mins.iter().copied().fold(0.0f32, f32::max);
+        block.d = f32_to_f16(max_scale / 63.0);
+        block.dmin = f32_to_f16(max_min / 63.0);
+
+        // 6-bit codes for each sub-block scale / minimum.
+        let inv_scale = if max_scale > 0.0 { 63.0 / max_scale } else { 0.0 };
+        let inv_min = if max_min > 0.0 { 63.0 / max_min } else { 0.0 };
+        let mut sc6 = [0u8; 8];
+        let mut m6 = [0u8; 8];
+        for j in 0..8 {
+            sc6[j] = (scales[j] * inv_scale).round().clamp(0.0, 63.0) as u8;
+            m6[j] = (mins[j] * inv_min).round().clamp(0.0, 63.0) as u8;
+        }
+
+        // 12-byte packed scale/min block (layout of `get_scale_min_k4`).
+        let mut packed = [0u8; 12];
+        for j in 0..4 {
+            packed[j] = sc6[j] | ((sc6[j + 4] >> 4) << 6);
+            packed[j + 4] = m6[j] | ((m6[j + 4] >> 4) << 6);
+        }
+        for j in 4..8 {
+            packed[j + 4] = (sc6[j] & 0x0F) | ((m6[j] & 0x0F) << 4);
+        }
+        block.scales = packed;
+
+        // Final quants against the parameters the decoder will actually use (f16-rounded d/dmin).
+        let d = f16_to_f32(block.d);
+        let dmin = f16_to_f32(block.dmin);
+        for j in 0..8 {
+            let step = d * sc6[j] as f32;
+            let offset = dmin * m6[j] as f32;
+            let sub = &chunk[j * 32..(j + 1) * 32];
+            let out = &mut quants[j * 32..(j + 1) * 32];
+            if step == 0.0 {
+                out.fill(0);
+                continue;
+            }
+            let inv = 1.0 / step;
+            for (q, &v) in out.iter_mut().zip(sub.iter()) {
+                *q = ((v + offset) * inv).round().clamp(0.0, 15.0) as u8;
+            }
+        }
+
+        // Nibble packing: 32 bytes cover 64 values, low nibble first.
+        for c in 0..4 {
+            for l in 0..32 {
+                block.qs[c * 32 + l] =
+                    (quants[c * 64 + l] & 0x0F) | ((quants[c * 64 + 32 + l] & 0x0F) << 4);
+            }
+        }
+    }
+}
+
+/// Least-squares refined scale + positive offset for one 32-element `Q4_K` sub-block.
+///
+/// Returns `(scale, min)` such that `x ~= scale * q - min` with `q` in `0..=15`.
+fn q4_k_sub_block_scale(x: &[f32], quants: &mut [u8]) -> (f32, f32) {
+    let mut lo = x[0];
+    let mut hi = x[0];
+    for &v in x {
+        if v < lo {
+            lo = v;
+        }
+        if v > hi {
+            hi = v;
+        }
+    }
+    if hi == lo {
+        quants.fill(0);
+        return (0.0, 0.0);
+    }
+    // The offset must be able to represent zero, otherwise all-positive or all-negative
+    // sub-blocks lose their absolute level.
+    let lo = lo.min(0.0);
+    let hi = hi.max(0.0);
+
+    let mut iscale = 15.0 / (hi - lo);
+    let mut scale = 1.0 / iscale;
+    for _ in 0..5 {
+        let mut sum_lx = 0.0f32;
+        let mut sum_l2 = 0.0f32;
+        for (q, &v) in quants.iter_mut().zip(x.iter()) {
+            let l = ((v - lo) * iscale).round().clamp(0.0, 15.0);
+            *q = l as u8;
+            sum_lx += (v - lo) * l;
+            sum_l2 += l * l;
+        }
+        if sum_l2 > 0.0 {
+            scale = sum_lx / sum_l2;
+        }
+        if scale <= 0.0 {
+            break;
+        }
+        iscale = 1.0 / scale;
+    }
+    (scale, -lo)
+}
+
 /// Dequantizes a `Q4_0` byte slice into `dst: &mut [f32]`.
 pub fn dequantize_row_q4_0(raw: &[u8], dst: &mut [f32]) {
     let nb = dst.len() / QK4_0;
@@ -376,6 +495,107 @@ mod tests {
         dequantize_row_q4_0(raw, &mut dst);
         for (a, b) in src.iter().zip(dst.iter()) {
             assert!((a - b).abs() < 0.25, "a={a}, b={b}");
+        }
+    }
+
+    #[test]
+    fn test_q4_k_roundtrip() {
+        let mut seed = 0x5eed_1234_u64;
+        let src: Vec<f32> = (0..QK_K * 3)
+            .map(|i| {
+                let base = ((i % 64) as f32 / 64.0 - 0.5) * 0.8;
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let noise = ((seed >> 33) as f32 / (1u64 << 31) as f32) - 1.0;
+                base + 0.02 * noise
+            })
+            .collect();
+
+        let mut blocks = vec![
+            BlockQ4_K {
+                d: 0,
+                dmin: 0,
+                scales: [0; 12],
+                qs: [0; 128],
+            };
+            3
+        ];
+        quantize_row_q4_k(&src, &mut blocks);
+
+        let raw =
+            unsafe { std::slice::from_raw_parts(blocks.as_ptr() as *const u8, blocks.len() * 144) };
+        let mut dst = vec![0.0f32; src.len()];
+        dequantize_row_q4_k(raw, &mut dst);
+
+        let mut max_err = 0.0f32;
+        let mut sum_sq = 0.0f32;
+        for (a, b) in src.iter().zip(dst.iter()) {
+            let e = (a - b).abs();
+            max_err = max_err.max(e);
+            sum_sq += e * e;
+        }
+        let rms = (sum_sq / src.len() as f32).sqrt();
+        assert!(max_err < 0.06, "max_err={max_err}");
+        assert!(rms < 0.02, "rms={rms}");
+    }
+
+    #[test]
+    fn test_q4_k_degenerate_blocks() {
+        // All zeros, a constant block, and an all-negative block must all survive.
+        for value in [0.0f32, 0.5, -0.25] {
+            let src = vec![value; QK_K];
+            let mut blocks = vec![
+                BlockQ4_K {
+                    d: 0,
+                    dmin: 0,
+                    scales: [0; 12],
+                    qs: [0; 128],
+                };
+                1
+            ];
+            quantize_row_q4_k(&src, &mut blocks);
+            let raw = unsafe {
+                std::slice::from_raw_parts(blocks.as_ptr() as *const u8, 144)
+            };
+            let mut dst = vec![0.0f32; QK_K];
+            dequantize_row_q4_k(raw, &mut dst);
+            for v in &dst {
+                assert!(v.is_finite(), "non-finite output for constant {value}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_q4_k_scale_codes_match_decoder() {
+        // A ramp per sub-block with growing amplitude: every 6-bit scale code must be
+        // readable back through the same path the decoder uses.
+        let src: Vec<f32> = (0..QK_K)
+            .map(|i| {
+                let j = i / 32;
+                ((i % 32) as f32 / 31.0 - 0.5) * 0.1 * (j as f32 + 1.0)
+            })
+            .collect();
+        let mut blocks = vec![
+            BlockQ4_K {
+                d: 0,
+                dmin: 0,
+                scales: [0; 12],
+                qs: [0; 128],
+            };
+            1
+        ];
+        quantize_row_q4_k(&src, &mut blocks);
+
+        let scales = blocks[0].scales;
+        let codes: Vec<(u8, u8)> = (0..8).map(|j| get_scale_min_k4(j, &scales)).collect();
+        for (j, &(sc, m)) in codes.iter().enumerate() {
+            assert!(sc > 0, "sub-block {j} lost its scale (code 0)");
+            assert!(m > 0, "sub-block {j} lost its minimum (code 0)");
+        }
+        // Amplitudes grow with j, so the scale codes must be non-decreasing.
+        for w in codes.windows(2) {
+            assert!(w[1].0 >= w[0].0, "scale codes not monotonic: {codes:?}");
         }
     }
 }
