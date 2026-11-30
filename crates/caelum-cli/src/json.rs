@@ -291,11 +291,28 @@ impl<'a> Parser<'a> {
                 out.push(b as char);
                 self.pos += 1;
             } else {
-                let s = std::str::from_utf8(&self.bytes[self.pos..])
+                // Decode one UTF-8 character from its lead byte and validate only that
+                // character's own bytes. Validating the whole remaining buffer here would
+                // re-scan megabytes per character, which is quadratic on files with many
+                // non-ASCII characters (a 7 MB tokenizer.json has ~790k of them).
+                let len = if b & 0xE0 == 0xC0 {
+                    2
+                } else if b & 0xF0 == 0xE0 {
+                    3
+                } else if b & 0xF8 == 0xF0 {
+                    4
+                } else {
+                    return Err("invalid UTF-8 in JSON string".to_string());
+                };
+                let end = self.pos + len;
+                if end > self.bytes.len() {
+                    return Err("invalid UTF-8 in JSON string".to_string());
+                }
+                let s = std::str::from_utf8(&self.bytes[self.pos..end])
                     .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
                 let ch = s.chars().next().ok_or_else(|| "EOF in UTF-8".to_string())?;
                 out.push(ch);
-                self.pos += ch.len_utf8();
+                self.pos = end;
             }
         }
         Err("unterminated JSON string".into())
@@ -353,6 +370,42 @@ mod tests {
         assert_eq!(
             msgs[1].get("content").and_then(JsonValue::as_str),
             Some("พิมพ์ \"สวัสดี\" ไทย 🚀")
+        );
+    }
+
+    /// A tokenizer.json has hundreds of thousands of multi-byte characters, so the
+    /// string parser must not re-validate the whole remaining buffer per character.
+    /// This would be quadratic: a 7 MB tokenizer took over 5 minutes to parse.
+    #[test]
+    fn test_json_parser_handles_many_multibyte_chars() {
+        // ~200k multi-byte characters spread over a large document.
+        let mut raw = String::with_capacity(1 << 20);
+        raw.push_str("{\"vocab\":{");
+        for i in 0..200_000 {
+            if i > 0 {
+                raw.push(',');
+            }
+            // A 3-byte Thai character, plus a 2-byte one.
+            raw.push_str("\"ก");
+            raw.push_str("ที่");
+            raw.push_str(&i.to_string());
+            raw.push_str("\":");
+            raw.push_str(&i.to_string());
+        }
+        raw.push_str("}}");
+
+        let v = JsonValue::parse(&raw).unwrap();
+        let JsonValue::Object(vocab) = v.get("vocab").unwrap() else {
+            panic!("vocab is not an object");
+        };
+        assert_eq!(vocab.len(), 200_000);
+        assert_eq!(
+            vocab.get("กที่0").and_then(JsonValue::as_usize),
+            Some(0)
+        );
+        assert_eq!(
+            vocab.get("กที่199999").and_then(JsonValue::as_usize),
+            Some(199_999)
         );
     }
 }
