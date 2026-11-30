@@ -6,6 +6,7 @@
     clippy::needless_borrows_for_generic_args
 )]
 
+mod convert;
 mod json;
 mod lenout;
 mod scheduler;
@@ -122,6 +123,7 @@ USAGE:
   caelum info
   caelum inspect <model.gguf>
   caelum quantize <in.gguf> <out.gguf> [--type q8_0|q4_0|q4_k|q6_k|q4_k_m|f16]
+  caelum convert <hf-dir> <out.gguf> [--type f16|f32|bf16] [--name NAME]
   caelum run <model.gguf> -p "<prompt>" [OPTIONS]
   caelum chat <model.gguf> [--system "..."] [--kv-q8] [--ctx 4096] [--threads N] [--gpu] [--kv-cache-dir DIR]
   caelum propose <model.gguf> --mode <mode> -p "<prompt>" [--kv-q8] [--threads N] [--max-tokens 512] [--gpu]
@@ -182,6 +184,7 @@ fn run_cli() -> Result<()> {
             cmd_inspect(path)
         }
         "quantize" => cmd_quantize(&args[2..]),
+        "convert" => convert::cmd_convert(&args[2..]),
         "run" => cmd_run(&args[2..]),
         "chat" => cmd_chat(&args[2..]),
         "propose" => cmd_propose(&args[2..]),
