@@ -116,6 +116,24 @@
           <div class="callout-title">💡 RAM-Aware Auto-Repack + Lazy KV Slots</div>
           ทุก Slot ที่ยังไม่มีผู้ใช้งานจะจอง RAM เป็น <strong>0 bytes</strong> (Lazy Allocation) และระบบจะตรวจ <code>MemAvailable</code> อัตโนมัติเพื่อข้าม CPU Weight Repack หากขนาดโมเดลเกิน 55% ของ RAM ว่าง ป้องกันอาการค้างหรือ Swap Thrashing
         </div>
+
+        <h3>ขั้นตอนที่ 4: แปลงโมเดล Hugging Face เป็น GGUF (ไม่ต้องมี Python)</h3>
+        <p>ถ้ามีโมเดลในรูปแบบ <code>safetensors</code> ของ Hugging Face (เช่น <code>Qwen2.5-7B-Instruct</code>) ให้แปลงเป็น GGUF ด้วยคำสั่งเดียว — รองรับทั้งไฟล์เดี่ยวและ Split-Shard:</p>
+        <div class="code-box">
+          <div class="code-header">
+            <span>Terminal (HF safetensors → GGUF)</span>
+            <button type="button" class="copy-btn" data-code="caelum convert /path/to/Qwen2.5-7B-Instruct /path/to/model.gguf --type f16">Copy</button>
+          </div>
+          <pre>caelum convert /path/to/Qwen2.5-7B-Instruct /path/to/model.gguf --type f16</pre>
+        </div>
+        <p>หรือเปลี่ยนความละเอียดของ GGUF ที่มีอยู่แล้วโดยไม่ต้องมีเครื่องมือภายนอก:</p>
+        <div class="code-box">
+          <div class="code-header">
+            <span>Terminal (Requantize GGUF)</span>
+            <button type="button" class="copy-btn" data-code="caelum quantize /path/to/in.gguf /path/to/out.gguf --type q4_k">Copy</button>
+          </div>
+          <pre>caelum quantize /path/to/in.gguf /path/to/out.gguf --type q4_k</pre>
+        </div>
       </div>
     </div>
 

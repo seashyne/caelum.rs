@@ -132,6 +132,16 @@ curl http://127.0.0.1:8000/v1/embeddings \
 #   http://127.0.0.1:8000/health (Live slots_active / queue_depth JSON)
 ```
 
+### Convert (Hugging Face safetensors → GGUF)
+
+```bash
+# Turn a Hugging Face Qwen2 checkpoint into a GGUF Caelum can load
+caelum convert /path/to/Qwen2.5-7B-Instruct /path/to/model.gguf --type f16
+
+# Re-quantize an existing GGUF in place (no external tooling)
+caelum quantize /path/to/in.gguf /path/to/out.gguf --type q4_k
+```
+
 ---
 
 ## Cross-Compilation (ARMv9 & WebAssembly)
