@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
-  <title>Caelum v0.12.0 &amp; mybot-cli — ระบบเอกสารและคู่มือการใช้งาน (Docs &amp; API)</title>
+  <title>Caelum v0.14.0 &amp; mybot-cli — ระบบเอกสารและคู่มือการใช้งาน (Docs &amp; API)</title>
   <link rel="stylesheet" href="../shared/theme.css">
   <link rel="stylesheet" href="./docs.css">
   <script src="./docs.js" defer></script>
@@ -12,7 +12,7 @@
 <body>
   <header>
     <a href="#" class="brand-wrap">
-      <span class="brand-badge" id="docs-version-badge">Engine v0.12.0</span>
+      <span class="brand-badge" id="docs-version-badge">Engine v0.14.0</span>
       <div class="brand-title">Caelum <span>Docs</span></div>
     </a>
     <div class="header-actions">
@@ -30,14 +30,15 @@
   </header>
 
   <section class="hero">
-    <h1>Caelum v0.12.0 Architecture &amp; Docs</h1>
-    <p>เอนจิน LLM ภาษา Pure Rust แบบ Zero-Dependency ที่รองรับ <strong>Multi-User Continuous Batching</strong>, <strong>Ultra-Low RAM</strong> (GPU 117.7 MB RSS / CPU 62 MB Idle), <strong>Split-GGUF</strong>, <strong>Qwen 3.5</strong>, <strong>Gemma 4</strong> และการ์ดจอ <strong>Intel Arc B580 (Vulkan wgpu)</strong></p>
+    <h1>Caelum v0.14.0 Architecture &amp; Docs</h1>
+    <p>เอนจิน LLM ภาษา Pure Rust แบบ Zero-Dependency ที่รองรับ <strong>Multi-User Continuous Batching</strong>, <strong>Ultra-Low RAM</strong> (GPU 117.7 MB RSS / CPU 62 MB Idle), <strong>Speculative Decoding</strong>, <strong>On-Disk KV Cache</strong>, <strong>Split-GGUF</strong>, <strong>Qwen 3.5</strong>, <strong>Gemma 4</strong> และการ์ดจอ <strong>Intel Arc B580 (Vulkan wgpu XMX)</strong></p>
     <div class="hero-tags">
       <span class="hero-tag">⚡ Multi-User Continuous Batching</span>
+      <span class="hero-tag">🚀 Prompt-Lookup Spec Decoding · 2.74×</span>
       <span class="hero-tag">🪶 GPU 117.7 MB RSS · CPU Q4_0/Q8_0 KV</span>
+      <span class="hero-tag">🧩 XMX Cooperative Matrix (Q4_K/Q5_K/Q6_K)</span>
+      <span class="hero-tag">💾 On-Disk KV Prefix Cache</span>
       <span class="hero-tag">🦀 100% Pure Rust · Split-GGUF</span>
-      <span class="hero-tag">🧠 Qwen 3.5 &amp; Gemma 4 GPU</span>
-      <span class="hero-tag">🛠️ OpenAI Tool Calling &amp; SSE</span>
     </div>
   </section>
 
@@ -56,7 +57,7 @@
     <!-- Panel 1: Quickstart -->
     <div role="tabpanel" id="panel-quickstart" aria-labelledby="tab-quickstart">
       <div class="panel-inner">
-        <h2>🚀 เริ่มต้นใช้งาน Caelum v0.12.0 ใน 1 นาที</h2>
+        <h2>🚀 เริ่มต้นใช้งาน Caelum v0.14.0 ใน 1 นาที</h2>
         <p class="lead-text">Caelum คือ LLM Inference Engine เขียนด้วย Pure Rust ที่รองรับทั้งการ์ดจอ Vulkan/Metal/DX12 (`wgpu`), CPU AVX-VNNI/AVX2 และ ARMv9 NEON พร้อม Multi-User Continuous Batching และจัดการ RAM แบบประหยัดสูงสุด</p>
 
         <h3>สถาปัตยกรรมภาพรวมของระบบ</h3>
@@ -75,6 +76,26 @@
             <div class="card-icon" aria-hidden="true">🪶</div>
             <div class="card-title">Ultra-Low RAM (v0.12.0)</div>
             <div class="card-desc">คืนหน้า <code>mmap</code> หลังโหลดขึ้น GPU ด้วย <code>MADV_DONTNEED</code> (GPU เหลือเพียง <strong>117.7 MB RSS</strong>), Compact Tokenizer, Lazy KV Slots และ <code>--kv-q4</code> (เล็กกว่า F32 ถึง 7.11×)</div>
+          </div>
+          <div class="card">
+            <div class="card-icon" aria-hidden="true">🚀</div>
+            <div class="card-title">Prompt-Lookup Spec Decoding (v0.14.0)</div>
+            <div class="card-desc">ร่าง N-gram จาก prompt/history แล้วตรวจใน forward pass เดียว — เร็วขึ้น <strong>2.74×</strong> บน prompt แบบ copy-heavy (97.0% acceptance) และผลลัพธ์ <strong>byte-identical</strong> กับโหมดปกติ (ปิดได้ด้วย <code>--no-spec</code>)</div>
+          </div>
+          <div class="card">
+            <div class="card-icon" aria-hidden="true">🧩</div>
+            <div class="card-title">XMX Cooperative Matrix (v0.13.0)</div>
+            <div class="card-desc">สร้าง SPIR-V <code>SPV_KHR_cooperative_matrix</code> เองโดยไม่เพิ่ม dependency เร่ง prefill/batching ของ <code>Q4_K</code> ได้ <strong>2.02×</strong> และ <code>Q5_K</code> ~<strong>4.6×</strong> พร้อม fallback WGSL อัตโนมัติ</div>
+          </div>
+          <div class="card">
+            <div class="card-icon" aria-hidden="true">💾</div>
+            <div class="card-title">On-Disk KV Prefix Cache (v0.14.0)</div>
+            <div class="card-desc">แคช KV ลงดิสก์รูปแบบ <code>CKV1</code> พร้อม checksum และ fingerprint ของโมเดล — เปิดเซิร์ฟเวอร์ใหม่แล้วข้าม prefill ของ prefix เดิมได้ทันทีด้วย <code>--kv-cache-dir DIR</code></div>
+          </div>
+          <div class="card">
+            <div class="card-icon" aria-hidden="true">🔌</div>
+            <div class="card-title">OpenAI API &amp; Embeddings (v0.14.0)</div>
+            <div class="card-desc">Sampler ครบ (<code>min_p</code>, penalties, <code>logit_bias</code>, <code>seed</code>), <code>finish_reason</code> ถูกต้อง, <code>usage</code> มี <code>cached_tokens</code>/<code>prefill_tps</code>/<code>decode_tps</code> และ <code>POST /v1/embeddings</code> สำหรับ RAG</div>
           </div>
           <div class="card">
             <div class="card-icon" aria-hidden="true">💻</div>
@@ -134,6 +155,38 @@
           </div>
           <pre>caelum quantize /path/to/in.gguf /path/to/out.gguf --type q4_k</pre>
         </div>
+
+        <h3>ขั้นตอนที่ 5: เร่ง Decode ด้วย Prompt-Lookup Speculative Decoding</h3>
+        <p>ตั้งแต่ v0.14.0 โหมดนี้เปิดให้อัตโนมัติทั้ง <code>run</code>, <code>chat</code> และ <code>serve</code> — ตัวเอนจินจะร่าง token จาก N-gram ของ prompt/บทสนทนาก่อน แล้วตรวจทั้งชุดใน forward pass เดียว ทำให้ผลลัพธ์เหมือนเดิมทุกไบต์:</p>
+        <div class="code-box">
+          <div class="code-header">
+            <span>Terminal (Speculative Decoding)</span>
+            <button type="button" class="copy-btn" data-code="caelum serve /path/to/model.gguf --gpu --slots 4 --ctx 2048 --port 8000">Copy</button>
+          </div>
+          <pre>caelum serve /path/to/model.gguf --gpu --slots 4 --ctx 2048 --port 8000</pre>
+        </div>
+        <p>ถ้าต้องการผลลัพธ์แบบ token-by-token ตรง ๆ หรือวัด baseline ให้ปิดด้วย <code>--no-spec</code>:</p>
+        <div class="code-box">
+          <div class="code-header">
+            <span>Terminal (Baseline)</span>
+            <button type="button" class="copy-btn" data-code="caelum run /path/to/model.gguf --no-spec --prompt &quot;อธิบาย Ownership ใน Rust&quot;">Copy</button>
+          </div>
+          <pre>caelum run /path/to/model.gguf --no-spec --prompt "อธิบาย Ownership ใน Rust"</pre>
+        </div>
+
+        <h3>ขั้นตอนที่ 6: เปิด On-Disk KV Prefix Cache ข้ามการรีสตาร์ท</h3>
+        <p>ระบุโฟลเดอร์แคชเพื่อให้ prompt prefix เดิม (system prompt, เอกสารยาว) ถูกนำกลับมาใช้ทันทีหลังเปิดเซิร์ฟเวอร์ใหม่ — ไฟล์เป็นรูปแบบ <code>CKV1</code> มี checksum และ fingerprint ของโมเดลกันการใช้แคชข้ามโมเดล และ prune ให้อัตโนมัติเมื่อเกิน 256 MB:</p>
+        <div class="code-box">
+          <div class="code-header">
+            <span>Terminal (Disk KV Cache)</span>
+            <button type="button" class="copy-btn" data-code="caelum serve /path/to/model.gguf --kv-cache-dir ~/.cache/caelum/kv --slots 4 --ctx 2048 --port 8000">Copy</button>
+          </div>
+          <pre>caelum serve /path/to/model.gguf --kv-cache-dir ~/.cache/caelum/kv --slots 4 --ctx 2048 --port 8000</pre>
+        </div>
+        <div class="callout tip">
+          <div class="callout-title">💡 Disk KV cache ทำงานร่วมกับ Spec Decoding</div>
+          เมื่อเปิดทั้งสองอย่าง เซิร์ฟเวอร์จะ log <code>Disk KV cache: reusing N prompt tokens</code> แล้วข้าม prefill ส่วนนั้นไปเลย — คำขอแรกหลังรีสตาร์ทจึงเร็วใกล้เคียงคำขอที่แคชอยู่ในหน่วยความจำ
+        </div>
       </div>
     </div>
 
@@ -141,7 +194,7 @@
     <div role="tabpanel" id="panel-mybot" aria-labelledby="tab-mybot" hidden="until-found">
       <div class="panel-inner">
         <h2>🤖 การใช้งานร่วมกับ mybot-cli &amp; Caelum Studio</h2>
-        <p class="lead-text">จับคู่ <strong>Caelum v0.12.0</strong> เข้ากับ <strong>mybot-cli</strong> Coding Agent, <strong>Caelum Studio</strong> Desktop App หรือ <strong>My Bot AI</strong> เพื่อใช้งาน AI แบบ Local 100% รองรับหลาย Session พร้อมกัน</p>
+        <p class="lead-text">จับคู่ <strong>Caelum v0.14.0</strong> เข้ากับ <strong>mybot-cli</strong> Coding Agent, <strong>Caelum Studio</strong> Desktop App หรือ <strong>My Bot AI</strong> เพื่อใช้งาน AI แบบ Local 100% รองรับหลาย Session พร้อมกัน</p>
 
         <h3>เชื่อมต่อ mybot-cli ใน 2 ขั้นตอน</h3>
         <ol>
@@ -172,11 +225,13 @@ model = "qwen2.5-7b-instruct"</pre>
           <pre>mybot --model caelum/qwen2.5-7b-instruct</pre>
         </div>
 
-        <h3>ความสามารถเด่นเมื่อใช้งาน Caelum v0.12.0 + Agent</h3>
+        <h3>ความสามารถเด่นเมื่อใช้งาน Caelum v0.14.0 + Agent</h3>
         <ul>
           <li><strong>Multi-Agent Concurrency:</strong> รันหลาย Agent หรือหลายหน้าต่างแชทพร้อมกันบนเซิร์ฟเวอร์เดียวผ่าน Continuous Batching (<code>--slots 4</code>)</li>
-          <li><strong>Agentic Tool Calling:</strong> รองรับ OpenAI Function Calling + Real-time SSE <code>delta.tool_calls</code> ไม่มี XML tag หลุด</li>
-          <li><strong>Per-Slot KV Prefix Caching:</strong> แชร์ System Prompt และบริบทบทสนทนาซ้ำได้ทันทีโดยไม่ต้องคำนวณ Prefill ใหม่</li>
+          <li><strong>Agentic Tool Calling:</strong> รองรับ OpenAI Function Calling + Real-time SSE <code>delta.tool_calls</code> พร้อม <code>finish_reason: "tool_calls"</code> ที่ถูกต้อง ไม่มี XML tag หลุด</li>
+          <li><strong>Fast Edits:</strong> Prompt-Lookup Spec Decoding เปิดเป็นค่าเริ่มต้น เหมาะกับงานแก้งโค้ดที่ agent ส่งบริบทเดิมซ้ำ ๆ (เร็วขึ้นสูงสุด 2.74×, ผลลัพธ์เหมือนเดิมทุกไบต์)</li>
+          <li><strong>Per-Slot KV Prefix Caching:</strong> แชร์ System Prompt และบริบทบทสนทนาซ้ำได้ทันทีโดยไม่ต้องคำนวณ Prefill ใหม่ และเก็บลงดิสก์ได้ด้วย <code>--kv-cache-dir</code></li>
+          <li><strong>Embeddings สำหรับ RAG:</strong> <code>POST /v1/embeddings</code> คืนเวกเตอร์ L2-normalized บน CPU/GPU ใช้ทำ index เอกสารในเครื่องได้โดยไม่ต้องพึ่งบริการภายนอก</li>
           <li><strong>Caelum Studio Desktop:</strong> จัดการโมเดล GGUF / Split-GGUF, ดาวน์โหลดจาก Hugging Face, และแชทในแอปเดสก์ท็อป Rust+Tauri</li>
         </ul>
 
@@ -288,7 +343,7 @@ for chunk in stream:
     <div role="tabpanel" id="panel-api" aria-labelledby="tab-api" hidden="until-found">
       <div class="panel-inner">
         <h2>📡 สเปก API Endpoints &amp; Live Batching Telemetry</h2>
-        <p class="lead-text">รายละเอียด Endpoint ทั้งหมดใน v0.12.0 พร้อมข้อมูลสถานะ Continuous Batching แบบเรียลไทม์บน <code>GET /health</code> (ตอบกลับเฉลี่ย 1.45 ms แม้ GPU กำลังทำงานเต็ม 4/4 slots)</p>
+        <p class="lead-text">รายละเอียด Endpoint ทั้งหมดใน v0.14.0 พร้อมข้อมูลสถานะ Continuous Batching แบบเรียลไทม์บน <code>GET /health</code> (ตอบกลับเฉลี่ย 1.45 ms แม้ GPU กำลังทำงานเต็ม 4/4 slots)</p>
 
         <h3>1. GET <code>/health</code> (Live Continuous Batching Telemetry)</h3>
         <div class="code-box">
@@ -296,7 +351,7 @@ for chunk in stream:
           <pre>{
   "status": "healthy",
   "engine": "caelum-rs",
-  "version": "0.12.0",
+  "version": "0.14.0",
   "model": "qwen2.5-7b-instruct-q4_k_m-00001-of-00002",
   "architecture": "qwen2",
   "template": "chatml",
@@ -366,7 +421,70 @@ for chunk in stream:
 }</pre>
         </div>
 
-        <h3>3. POST <code>/v1/celestia/propose</code> (Strict SchemaGrammar JSON Proposals)</h3>
+        <h4>Sampling ที่รองรับ (v0.14.0)</h4>
+        <div tabindex="0" role="region" aria-labelledby="sampler-table-caption" class="table-wrap">
+          <table>
+            <caption id="sampler-table-caption">พารามิเตอร์ Sampling บน <code>/v1/chat/completions</code> และ <code>/v1/completions</code></caption>
+            <thead>
+              <tr>
+                <th scope="col">ฟิลด์</th>
+                <th scope="col">CLI</th>
+                <th scope="col">ผลลัพธ์</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row"><code>min_p</code></th>
+                <td data-label="CLI"><code>--min-p</code></td>
+                <td data-label="ผลลัพธ์">ตัด token ที่ probability ต่ำกว่า <code>min_p × p_max</code> ออกก่อนสุ่ม</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>frequency_penalty</code> / <code>presence_penalty</code></th>
+                <td data-label="CLI">—</td>
+                <td data-label="ผลลัพธ์">ลดโทเคนที่ใช้บ่อยหรือเคยปรากฏแล้วตามค่าที่กำหนด</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>repeat_last_n</code></th>
+                <td data-label="CLI">—</td>
+                <td data-label="ผลลัพธ์">ขนาดหน้าต่างย้อนหลังที่ใช้คิด repetition penalty</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>logit_bias</code></th>
+                <td data-label="CLI">—</td>
+                <td data-label="ผลลัพธ์">บวก/ลบ logit ของ token id ที่ระบุ (เช่น บังคับหรือห้ามคำบางคำ)</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>seed</code></th>
+                <td data-label="CLI"><code>--seed</code></td>
+                <td data-label="ผลลัพธ์">ทำให้การสุ่มทำซ้ำได้ผลเดิม</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h4>Response Fields</h4>
+        <ul>
+          <li><code>finish_reason</code> — <code>"stop"</code>, <code>"length"</code> หรือ <code>"tool_calls"</code> ตรงตามสาเหตุที่จบจริง</li>
+          <li><code>usage.prompt_tokens_details.cached_tokens</code> — จำนวน prompt token ที่มาจาก KV prefix cache (ไม่ต้อง prefill ใหม่)</li>
+          <li><code>usage.prefill_tps</code> / <code>usage.decode_tps</code> — ความเร็วของคำขอนั้น ๆ ทั้งแบบ JSON และ SSE</li>
+        </ul>
+
+        <h3>3. POST <code>/v1/embeddings</code> (Last-Token Pooled, L2-Normalized)</h3>
+        <p>สร้างเวกเตอร์สำหรับ RAG หรือ semantic search ได้ในเครื่อง — รับ <code>input</code> เป็น string เดี่ยวหรือ array และคืนค่า normalized แล้ว:</p>
+        <div class="code-box">
+          <div class="code-header">
+            <span>curl</span>
+            <button type="button" class="copy-btn" data-code="curl http://127.0.0.1:8000/v1/embeddings \
+  -H &quot;Content-Type: application/json&quot; \
+  -d '{&quot;model&quot;: &quot;qwen2.5-7b-instruct&quot;, &quot;input&quot;: [&quot;caelum คืออะไร&quot;, &quot;zero-copy split gguf&quot;]}'">Copy</button>
+          </div>
+          <pre>curl http://127.0.0.1:8000/v1/embeddings \
+  -H "Content-Type: application/json" \
+  -d '{"model": "qwen2.5-7b-instruct", "input": ["caelum คืออะไร", "zero-copy split gguf"]}'</pre>
+        </div>
+        <p>ทำงานได้ทั้ง CPU และ GPU; ถ้า build GPU ใดไม่มี embedding path จะตอบ <code>400</code> พร้อมเหตุผลแทนการคืนเวกเตอร์ที่ไม่ถูกต้อง</p>
+
+        <h3>4. POST <code>/v1/celestia/propose</code> (Strict SchemaGrammar JSON Proposals)</h3>
         <div class="code-box">
           <div class="code-header">
             <span>curl</span>
@@ -384,7 +502,7 @@ for chunk in stream:
     <!-- Panel 5: GPU Turbo & Ultra-Low RAM -->
     <div role="tabpanel" id="panel-gpu" aria-labelledby="tab-gpu" hidden="until-found">
       <div class="panel-inner">
-        <h2>⚡ Intel Arc B580 GPU Turbo &amp; Ultra-Low RAM (v0.12.0)</h2>
+        <h2>⚡ Intel Arc B580 GPU Turbo, XMX &amp; Ultra-Low RAM (v0.14.0)</h2>
         <p class="lead-text">สถาปัตยกรรม GPU Compute + Continuous Batching + ระบบคืนหน่วยความจำระดับ OS ที่วัดผลจริงบนเครื่อง Intel Core i5-13400F + Intel Arc B580 12 GB (Vulkan 1.4)</p>
 
         <div class="cards-grid">
@@ -404,7 +522,65 @@ for chunk in stream:
             <div class="card-title">4. Compact Tokenizer &amp; Lazy KV</div>
             <div class="card-desc">ย่อ BPE merges เป็น <code>(u32, u32)</code> + Flat Byte Arena ลด Private Heap ลงครึ่งหนึ่ง และจอง KV Slot แบบ Lazy (0 bytes เมื่อยังไม่ใช้) + โหมด <code>--kv-q4</code> (7.11× เล็กกว่า F32)</div>
           </div>
+          <div class="card">
+            <div class="card-title">5. XMX Cooperative Matrix (v0.13.0)</div>
+            <div class="card-desc">สร้าง SPIR-V <code>SPV_KHR_cooperative_matrix</code> (<code>M=8, N=16, K=16</code>, f16×f16+f32) ผ่าน <code>wgpu 30</code> โดยไม่เพิ่ม crate — เร่ง batched prefill ของ <code>Q4_K</code>/<code>Q5_K</code>/<code>Q6_K</code>/<code>F16</code>/<code>F32</code> และถอยไปใช้ WGSL อัตโนมัติบน GPU ที่ไม่มี XMX</div>
+          </div>
+          <div class="card">
+            <div class="card-title">6. Prompt-Lookup Spec Decoding (v0.14.0)</div>
+            <div class="card-desc">ร่าง N-gram จาก prompt/history แล้ว verify แบบ penalty-aware greedy ใน pass เดียว — <strong>2.74×</strong> decode บน prompt แบบ copy-heavy (97.0% acceptance) และผลลัพธ์เหมือน <code>--no-spec</code> ทุกไบต์</div>
+          </div>
+          <div class="card">
+            <div class="card-title">7. On-Disk KV Prefix Cache (v0.14.0)</div>
+            <div class="card-desc">ไฟล์ <code>CKV1</code> + FNV-1a checksum + model fingerprint, longest-prefix match, เขียนแบบ atomic <code>tmp + rename</code> และ prune ที่ 256 MB — เปิด <code>--kv-cache-dir DIR</code> แล้วข้าม prefill ข้าม process ได้</div>
+          </div>
+          <div class="card">
+            <div class="card-title">8. Gemma 2 / Gemma 3 บน GPU (v0.14.0)</div>
+            <div class="card-desc">Sliding-window attention, dual RoPE theta (local/global), <code>query_pre_attn_scalar</code>, attention + final logit soft-cap, GeGLU, post-attention/FFN RMSNorm และ <code>embed_scale = sqrt(hidden)</code> — ตรวจ parity กับ CPU ที่ <code>max |Δ| &lt; 5e-3</code></div>
+          </div>
         </div>
+
+        <h3>XMX GEMM บน Intel Arc B580 (Vulkan 1.4)</h3>
+        <div tabindex="0" role="region" aria-labelledby="xmx-bench-caption" class="table-wrap">
+          <table>
+            <caption id="xmx-bench-caption">Batched prefill / continuous batching ผ่าน hardware cooperative matrix (v0.13.0)</caption>
+            <thead>
+              <tr>
+                <th scope="col">Weight type</th>
+                <th scope="col">เวลา</th>
+                <th scope="col">Throughput</th>
+                <th scope="col">เทียบ WGSL</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row"><code>Q4_K</code></th>
+                <td data-label="เวลา">0.189 ms</td>
+                <td data-label="Throughput"><span class="badge-pill green">2,838 GFLOP/s</span></td>
+                <td data-label="เทียบ WGSL"><strong>2.02×</strong> เร็วกว่า <code>B4</code></td>
+              </tr>
+              <tr>
+                <th scope="row"><code>Q5_K</code></th>
+                <td data-label="เวลา">0.214 ms</td>
+                <td data-label="Throughput"><span class="badge-pill green">2,513 GFLOP/s</span></td>
+                <td data-label="เทียบ WGSL"><strong>~4.6×</strong> เร็วกว่า</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>Q6_K</code></th>
+                <td data-label="เวลา">0.193–0.208 ms</td>
+                <td data-label="Throughput"><span class="badge-pill green">2,585–2,784 GFLOP/s</span></td>
+                <td data-label="เทียบ WGSL">ใช้ 64-wide K tile + 2 accumulator tiles</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>F16</code> / <code>F32</code></th>
+                <td data-label="เวลา">—</td>
+                <td data-label="Throughput">multi-subgroup SLM tiling</td>
+                <td data-label="เทียบ WGSL">ครอบ Llama/Qwen, Qwen3.5, Gemma 4</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>นอกจากนี้ Xe2 ยังปรับ path <code>B=1</code> decode: <code>Q8_0</code> แบบ 4-byte aligned (<code>36B = 9 u32</code>, <strong>4.0×</strong> เร็วขึ้น → 225 GB/s), <code>Q4_0</code> (<code>20B = 5 u32</code>, 2.8× → 159 GB/s / 145 tok/s บน 1.3B), <code>Q4_K</code> 2×-unrolled SSA (0.044 ms / 213 GB/s) และ <code>F32</code> 4×-unrolled (327 GB/s)</p>
 
         <h3>ผลวัดความเร็วบน Intel Arc B580 (Vulkan wgpu)</h3>
         <div tabindex="0" role="region" aria-labelledby="gpu-bench-caption" class="table-wrap">
@@ -543,7 +719,7 @@ for chunk in stream:
   </main>
 
   <footer>
-    <p><strong>Caelum Engine v0.12.0 &amp; mybot-cli</strong> — Zero-Dependency Multi-User Continuous Batching LLM Platform for Vulkan/Metal/DX12 GPUs &amp; ARMv9/x86 CPUs.</p>
+    <p><strong>Caelum Engine v0.14.0 &amp; mybot-cli</strong> — Zero-Dependency Multi-User Continuous Batching LLM Platform for Vulkan/Metal/DX12 GPUs &amp; ARMv9/x86 CPUs.</p>
     <p class="footer-sub">Part of the Cetia, Celestia &amp; Lenout Ecosystem by @seashyne</p>
   </footer>
 </body>

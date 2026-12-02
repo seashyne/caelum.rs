@@ -27,3 +27,24 @@ pub fn resolve(path: &str) -> Option<(&'static str, &'static str)> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{CHAT_HTML, DOCS_HTML};
+
+    /// The built-in pages carry a static version for no-JS clients and search
+    /// results; keep it equal to the crate version so `/docs` never lags a
+    /// release.
+    #[test]
+    fn built_in_pages_show_the_crate_version() {
+        let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+        assert!(
+            DOCS_HTML.contains(&version),
+            "docs page is missing {version}"
+        );
+        assert!(
+            CHAT_HTML.contains(&version),
+            "chat page is missing {version}"
+        );
+    }
+}
