@@ -15,7 +15,7 @@ jobs:
     name: Test (x86_64) + Cross-Check (ARMv9 & WASM32)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Rust toolchain & targets
         uses: dtolnay/rust-toolchain@stable
