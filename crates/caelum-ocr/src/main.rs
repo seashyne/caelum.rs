@@ -12,6 +12,7 @@ mod nine;
 mod rec;
 mod text;
 mod thai;
+mod words;
 
 use std::path::PathBuf;
 

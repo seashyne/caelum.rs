@@ -22,7 +22,7 @@ cargo build -p caelum-ocr --release
 ./target/release/caelum-ocr read page.png \
   --model-dir "$OCR_MODEL_DIR"
 
-# the Python runtime's shape: text, lines with boxes and confidences, timings
+# the Python runtime's shape: text, lines with boxes, confidences and word boxes, timings
 ./target/release/caelum-ocr read page.png --model-dir "$OCR_MODEL_DIR" --json
 ```
 
@@ -104,6 +104,10 @@ plan is built once and accepts any batch width.
   own characters, a 48x80 grey window centred on the character is classified by
   `judge9.onnx`; at or above `threshold` the character becomes ๙. Only a ๕ can
   change, and the line's text is replaced only if nothing else did.
+- Word boxes (`_words`, `_advance`): each line is cut into the tokens the
+  recognizer spaced, with each token's box interpolated along the line quad and
+  mapped back to the original image; a line without character positions is one
+  word.
 - Reading order: the XY-cut column pass (`_blocks`, `_banded_columns`,
   `_next_to`), the prose test, the list guard (`_list_pair`, `_start_rep`), the
   numbered-across test, and rows by vertical overlap in the deskewed frame. The
@@ -116,8 +120,7 @@ plan is built once and accepts any batch width.
 These are the Python runtime's remaining quality stages; without them the port
 can differ on pages that need them:
 
-- Word boxes, `dropped` reasons, `_fragments`, dewarp, `paragraphs`,
-  `thai_no_space`.
+- `dropped` reasons, `_fragments`, dewarp, `paragraphs`, `thai_no_space`.
 
 ## CI
 

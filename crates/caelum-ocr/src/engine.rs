@@ -14,6 +14,7 @@ use crate::layout::{self, ColsRules};
 use crate::nine::{self, Judge9};
 use crate::rec::{self, CharInfo, Rec};
 use crate::text::{self, RecCfg};
+use crate::words::{self, Word};
 
 #[derive(Clone, Serialize)]
 pub struct Line {
@@ -22,6 +23,7 @@ pub struct Line {
     pub row: usize,
     #[serde(rename = "box")]
     pub box_: Vec<[f32; 2]>,
+    pub words: Vec<Word>,
 }
 
 #[derive(Serialize)]
@@ -345,7 +347,7 @@ impl Engine {
         for (ri, row) in page.rows.iter().enumerate() {
             let mut parts = Vec::new();
             for &i in row {
-                let (raw, conf, _) = &page.rec[i];
+                let (raw, conf, chars) = &page.rec[i];
                 let mut t = text::clean(raw);
                 if self.cfg.decimal_comma {
                     t = text::decimal_comma(&t);
@@ -357,13 +359,15 @@ impl Engine {
                 if absorbed.contains(&i) {
                     continue;
                 }
-                if let Some((raw9, _)) = nine.get(&i) {
+                let mut line_chars: &[CharInfo] = chars;
+                if let Some((raw9, chars9)) = nine.get(&i) {
                     let mut new = text::clean(raw9);
                     if self.cfg.decimal_comma {
                         new = text::decimal_comma(&new);
                     }
                     if nine::only_nines(&t, &new) {
                         t = new;
+                        line_chars = chars9;
                     }
                 }
                 parts.push(t.clone());
@@ -374,11 +378,23 @@ impl Engine {
                         [round1(q[0]), round1(q[1])]
                     })
                     .collect();
+                let mut ws = words::words(line_chars, &page.boxes[i], &t, *conf);
+                for w in &mut ws {
+                    w.box_ = w
+                        .box_
+                        .iter()
+                        .map(|p| {
+                            let q = geom::apply(&back, *p);
+                            [round1(q[0]), round1(q[1])]
+                        })
+                        .collect();
+                }
                 lines.push(Line {
                     text: t,
                     confidence: (conf * 10000.0).round() / 10000.0,
                     row: ri,
                     box_: mapped,
+                    words: ws,
                 });
             }
             if !parts.is_empty() {
