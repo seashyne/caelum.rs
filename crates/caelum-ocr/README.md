@@ -22,7 +22,7 @@ cargo build -p caelum-ocr --release
 ./target/release/caelum-ocr read page.png \
   --model-dir "$OCR_MODEL_DIR"
 
-# the Python runtime's shape: text, lines with boxes, confidences and word boxes, timings
+# the Python runtime's shape: text, lines (boxes, confidences, words), dropped lines, timings
 ./target/release/caelum-ocr read page.png --model-dir "$OCR_MODEL_DIR" --json
 ```
 
@@ -108,6 +108,11 @@ plan is built once and accepts any batch width.
   recognizer spaced, with each token's box interpolated along the line quad and
   mapped back to the original image; a line without character positions is one
   word.
+- `dropped` reasons: every line the filter throws away is reported with its
+  text, confidence, row, box and reason (`empty`, `low_confidence`,
+  `too_short`, `invalid_thai`), so a caller can tell a page the model reads
+  badly from one with a stamp or a signature. Fragments are not identified, so
+  a fragment box appears here where Python leaves it out.
 - Reading order: the XY-cut column pass (`_blocks`, `_banded_columns`,
   `_next_to`), the prose test, the list guard (`_list_pair`, `_start_rep`), the
   numbered-across test, and rows by vertical overlap in the deskewed frame. The
@@ -120,7 +125,7 @@ plan is built once and accepts any batch width.
 These are the Python runtime's remaining quality stages; without them the port
 can differ on pages that need them:
 
-- `dropped` reasons, `_fragments`, dewarp, `paragraphs`, `thai_no_space`.
+- `_fragments`, dewarp, `paragraphs`, `thai_no_space`.
 
 ## CI
 

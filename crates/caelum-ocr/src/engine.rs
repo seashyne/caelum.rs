@@ -27,6 +27,16 @@ pub struct Line {
 }
 
 #[derive(Serialize)]
+pub struct Dropped {
+    pub text: String,
+    pub confidence: f32,
+    pub row: usize,
+    #[serde(rename = "box")]
+    pub box_: Vec<[f32; 2]>,
+    pub reason: &'static str,
+}
+
+#[derive(Serialize)]
 pub struct Timing {
     pub det_ms: f32,
     pub rec_ms: f32,
@@ -37,6 +47,7 @@ pub struct Timing {
 pub struct Page {
     pub text: String,
     pub lines: Vec<Line>,
+    pub dropped: Vec<Dropped>,
     pub text_angle: f32,
     pub rotation: i32,
     pub timing: Timing,
@@ -343,6 +354,7 @@ impl Engine {
         let back = geom::invert(&tf).unwrap_or(IDENTITY);
         let hmed = layout::line_height(&page.boxes);
         let mut lines = Vec::new();
+        let mut dropped = Vec::new();
         let mut rows_text = Vec::new();
         for (ri, row) in page.rows.iter().enumerate() {
             let mut parts = Vec::new();
@@ -352,11 +364,25 @@ impl Engine {
                 if self.cfg.decimal_comma {
                     t = text::decimal_comma(&t);
                 }
-                let hratio = geom::quad_h(&page.boxes[i]) / hmed;
-                if text::drop_reason(&t, *conf, hratio, &self.cfg.rec).is_some() {
+                if absorbed.contains(&i) {
                     continue;
                 }
-                if absorbed.contains(&i) {
+                let mapped: Vec<[f32; 2]> = page.boxes[i]
+                    .iter()
+                    .map(|&p| {
+                        let q = geom::apply(&back, p);
+                        [round1(q[0]), round1(q[1])]
+                    })
+                    .collect();
+                let hratio = geom::quad_h(&page.boxes[i]) / hmed;
+                if let Some(reason) = text::drop_reason(&t, *conf, hratio, &self.cfg.rec) {
+                    dropped.push(Dropped {
+                        text: t,
+                        confidence: (conf * 10000.0).round() / 10000.0,
+                        row: ri,
+                        box_: mapped,
+                        reason,
+                    });
                     continue;
                 }
                 let mut line_chars: &[CharInfo] = chars;
@@ -371,13 +397,6 @@ impl Engine {
                     }
                 }
                 parts.push(t.clone());
-                let mapped: Vec<[f32; 2]> = page.boxes[i]
-                    .iter()
-                    .map(|&p| {
-                        let q = geom::apply(&back, p);
-                        [round1(q[0]), round1(q[1])]
-                    })
-                    .collect();
                 let mut ws = words::words(line_chars, &page.boxes[i], &t, *conf);
                 for w in &mut ws {
                     w.box_ = w
@@ -409,6 +428,7 @@ impl Engine {
         Ok(Page {
             text: rows_text.join("\n"),
             lines,
+            dropped,
             text_angle: round2(page.angle + straightened),
             rotation,
             timing: Timing {
