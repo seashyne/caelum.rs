@@ -1,0 +1,114 @@
+# caelum-ocr
+
+OpenThai2.2-OCR-Text in pure Rust. No Python, no OpenCV, no ONNX Runtime: the
+detector and the CTC recognizer run on [`tract`](https://github.com/sonos/tract)
+and the image work (resize, perspective crop, grey, `flatten`, minimum-area
+rectangles) is implemented here.
+
+It is a port of `runtime/line_engine.py` from the model folder, and the Python
+runtime stays the reference: `scripts/parity.py` runs both on the same image and
+reports the character error rate of the port against it.
+
+## Build and run
+
+The model folder is not in this repository (the weights are ~15 MB of ONNX and
+live outside it). Point `--model-dir` or `OCR_MODEL_DIR` at it.
+
+```bash
+# from the workspace root
+cargo build -p caelum-ocr --release
+
+# text to stdout, timings to stderr
+./target/release/caelum-ocr read page.png \
+  --model-dir "$OCR_MODEL_DIR"
+
+# the Python runtime's shape: text, lines with boxes and confidences, timings
+./target/release/caelum-ocr read page.png --model-dir "$OCR_MODEL_DIR" --json
+```
+
+The default model folder is `models/OpenThai2.2-OCR-Text-20261127` relative to
+the working directory.
+
+## Parity with the Python runtime
+
+```bash
+python crates/caelum-ocr/scripts/parity.py page.png other.png
+```
+
+It runs the Python runtime from the model folder itself, so use an interpreter
+that has that runtime's dependencies (openvino/onnxruntime, opencv, pyclipper).
+
+| page | lines (py / rs) | CER (rs vs py) |
+| :--- | :---: | :---: |
+| printed book page, single column | 35 / 35 | **0.0063** |
+| same page, boxed copy (right half) | 33 / 32 | 0.0196 |
+| two-column page (two copies side by side) | 70 / 70 | **0.0080** |
+| figure: page and its boxed copy | 66 / 66 | 0.0295 |
+| exam sheet, dense Thai | 81 / 81 | 0.0379 |
+| handwritten note (out of model scope) | 11 / 9 | 0.2846 |
+
+On the two-column page both runtimes read the left column to its end (35 lines)
+before the right one, so the XY-cut agrees, not just the text.
+
+The differences are two-sided: the port reads `80%TBSA` where Python reads
+`809%TBSA`, and `http://` where Python reads `http:/`. Boxes are a pixel or two
+apart because connected components stand in for OpenCV's contours, and that is
+enough to change a close call on a dense page.
+
+## Speed (CPU, single thread, this machine)
+
+| page | Python (OpenVINO bf16) | caelum-ocr (tract f32) |
+| :--- | :---: | :---: |
+| book page, 1006x1400, 35 lines | 251 + 676 ms | 492 + 1651 ms |
+
+The port is ~2x slower: tract has no bf16/AMX kernels, and OpenVINO compiles a
+plan per shape. The detector's plan is cached per input size; the recognizer's
+plan is built once and accepts any batch width.
+
+## What is ported
+
+- Detector: white 5% border, long side to `limit` (1280), 32-aligned resize,
+  `/255` + mean/std in BGR, DB probability map, threshold from `det.yml`,
+  connected components -> minimum-area rectangles, box score, unclip.
+- Unclip without `pyclipper`: offsetting a rectangle's outline with round joins
+  and taking its minimum-area rectangle again returns the rectangle grown by the
+  offset distance, so the port grows the rectangle by
+  `area * unclip / perimeter` per side.
+- Line splitting (`split_gap`), the width-batched recognizer, `flatten` at the
+  recognizer's height, greedy CTC with per-character positions.
+- The line filter (`drop_below`, `min_chars`, the digit and Latin exceptions,
+  `invalid_share`), `fix_scripts`, `decimal_comma`, `canonical` (NFC, mark
+  order, sara am, legacy PUA glyphs).
+- Reading order: the XY-cut column pass (`_blocks`, `_banded_columns`,
+  `_next_to`), the prose test, the list guard (`_list_pair`, `_start_rep`), the
+  numbered-across test, and rows by vertical overlap in the deskewed frame. The
+  unrotated frame is tried as an alternative when it finds more blocks, as in
+  Python. The tests use the raw readings, so recognition happens before the
+  order is decided.
+
+## Not ported yet
+
+These are the Python runtime's quality stages; without them the port matches on
+single-column printed pages and can differ on the rest:
+
+- Orientation (`_sideways`, `_upside_down`, deskew) — the page must be upright.
+- Floating-mark attachment (`_attach_marks`), `rec2` (loopless Thai fonts), and
+  `judge9` (old-style ๙ read as ๕).
+- Word boxes, `dropped` reasons, `text_angle`/`rotation`, dewarp, `paragraphs`,
+  `thai_no_space`.
+
+## CI
+
+`caelum-ocr` is excluded from the workspace's aarch64 cross-check:
+tract-linalg's ARM64 assembly needs an aarch64 cross toolchain in the image.
+Everything else (`cargo test --workspace`, `cargo build --release`) covers it.
+
+## Notes on tract
+
+- `det.onnx` cannot be optimized with symbolic dimensions (its FPN `Resize` /
+  `Concat` shapes are not provable), and its `value_info` entries block a
+  concrete input fact. The detector is therefore loaded with
+  `with_ignore_value_info(true)` and a fixed `[1, 3, H, W]` fact, one plan per
+  page size (~80 ms to build, cached).
+- `rec.onnx` and `judge9.onnx` run with symbolic dimensions, so one plan serves
+  every batch and width.

@@ -25,8 +25,11 @@ jobs:
       - name: Run workspace unit & integration tests (x86_64)
         run: cargo test --workspace
 
+      # caelum-ocr is excluded: tract-linalg's ARM64 assembly needs an
+      # aarch64 cross toolchain (gcc-aarch64-linux-gnu) in the image, and the
+      # OCR crate is not part of the ARMv9 kernel surface this job checks.
       - name: Cross-check ARMv9 / AArch64 (NEON + DotProd kernels)
-        run: cargo check --workspace --target aarch64-unknown-linux-gnu
+        run: cargo check --workspace --exclude caelum-ocr --target aarch64-unknown-linux-gnu
 
       - name: Cross-check WebAssembly (core crates)
         run: >

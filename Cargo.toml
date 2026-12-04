@@ -7,6 +7,7 @@ members = [
     "crates/caelum-tokenizer",
     "crates/caelum-models",
     "crates/caelum-cli",
+    "crates/caelum-ocr",
 ]
 
 [workspace.package]
