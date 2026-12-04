@@ -1,4 +1,5 @@
-//! The page pipeline: detect, split merged lines, read, filter, order, join.
+//! The page pipeline: detect, orient, split merged lines, read, filter, order,
+//! join — the order `LineOCR.read` uses.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -7,9 +8,9 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 
 use crate::det::{Det, DetCfg};
-use crate::geom::{self, Img, Quad};
+use crate::geom::{self, Img, Pt, Quad};
 use crate::layout::{self, ColsRules};
-use crate::rec::Rec;
+use crate::rec::{self, CharInfo, Rec};
 use crate::text::{self, RecCfg};
 
 #[derive(Clone, Serialize)]
@@ -32,7 +33,17 @@ pub struct Timing {
 pub struct Page {
     pub text: String,
     pub lines: Vec<Line>,
+    pub text_angle: f32,
+    pub rotation: i32,
     pub timing: Timing,
+}
+
+struct OriCfg {
+    enabled: bool,
+    sample: usize,
+    flip_below: f32,
+    flip_margin: f32,
+    deskew_above: f32,
 }
 
 struct Cfg {
@@ -41,13 +52,18 @@ struct Cfg {
     split_gap: f32,
     decimal_comma: bool,
     cols: ColsRules,
+    ori: OriCfg,
+    rec2_min_mixed: usize,
 }
 
 pub struct Engine {
     det: Det,
     rec: Rec,
+    rec2: Option<Rec>,
     cfg: Cfg,
 }
+
+const IDENTITY: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
 fn json_f32(v: &serde_json::Value, path: &[&str]) -> Option<f32> {
     let mut cur = v;
@@ -72,7 +88,9 @@ fn json_bool(v: &serde_json::Value, path: &[&str]) -> Option<bool> {
 /// The `PostProcess` numbers of a PaddleX inference.yml (`det.yml`).
 fn yaml_postprocess(path: &Path) -> std::collections::HashMap<String, f32> {
     let mut out = std::collections::HashMap::new();
-    let Ok(text) = std::fs::read_to_string(path) else { return out };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return out;
+    };
     let mut in_post = false;
     for raw in text.lines() {
         if raw.starts_with("PostProcess:") {
@@ -93,6 +111,36 @@ fn yaml_postprocess(path: &Path) -> std::collections::HashMap<String, f32> {
         }
     }
     out
+}
+
+fn dist(a: Pt, b: Pt) -> f32 {
+    ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt()
+}
+
+/// `_vertical`: +1 for a line at least `ratio` times taller than wide, -1 for
+/// one that much wider than tall, 0 otherwise.
+fn vertical(b: &Quad, ratio: f32) -> i32 {
+    let (w, h) = (dist(b[0], b[1]), dist(b[0], b[3]));
+    if h >= ratio * w.max(1.0) {
+        1
+    } else if w >= ratio * h.max(1.0) {
+        -1
+    } else {
+        0
+    }
+}
+
+/// `_mixed`: Latin letters inside words that also hold Thai letters.
+fn mixed(text: &str) -> usize {
+    text.split_whitespace()
+        .map(|tok| {
+            if tok.chars().any(|c| ('\u{E01}'..='\u{E4E}').contains(&c)) {
+                tok.chars().filter(|c| c.is_ascii_alphabetic()).count()
+            } else {
+                0
+            }
+        })
+        .sum()
 }
 
 impl Engine {
@@ -132,9 +180,20 @@ impl Engine {
                 list_max_w: json_f32(&user, &["cols", "list_max_w"]).unwrap_or(10.0),
                 list_enum: json_f32(&user, &["cols", "list_enum"]).unwrap_or(0.0),
             },
+            ori: OriCfg {
+                enabled: json_bool(&user, &["ori", "enabled"]).unwrap_or(true),
+                sample: json_usize(&user, &["ori", "sample"]).unwrap_or(8),
+                flip_below: json_f32(&user, &["ori", "flip_below"]).unwrap_or(0.8),
+                flip_margin: json_f32(&user, &["ori", "flip_margin"]).unwrap_or(0.15),
+                deskew_above: json_f32(&user, &["ori", "deskew_above"]).unwrap_or(2.5),
+            },
+            rec2_min_mixed: json_usize(&user, &["rec2", "min_mixed"]).unwrap_or(1),
         };
         let mut rec_model = Rec::load(&dir.join("rec.onnx"), &dir.join("rec_dict.txt"))?;
-        rec_model.color = match user.get("rec").and_then(|r| r.get("color")).and_then(|c| c.as_str())
+        rec_model.color = match user
+            .get("rec")
+            .and_then(|r| r.get("color"))
+            .and_then(|c| c.as_str())
         {
             Some(c) => c.to_string(),
             None => "flatten".into(),
@@ -142,22 +201,72 @@ impl Engine {
         rec_model.height = json_usize(&user, &["rec", "height"]).unwrap_or(48);
         rec_model.max_w = json_usize(&user, &["rec", "max_w"]).unwrap_or(3200);
         rec_model.batch = json_usize(&user, &["rec", "batch"]).unwrap_or(16);
-        Ok(Self { det: Det::load(&dir.join("det.onnx"))?, rec: rec_model, cfg })
+        // rec2: a second recognizer for loopless Thai faces, same charset
+        let rec2_file = user
+            .get("rec2")
+            .and_then(|r| r.get("file"))
+            .and_then(|f| f.as_str())
+            .unwrap_or("");
+        let rec2 = if !rec2_file.is_empty() && dir.join(rec2_file).exists() {
+            let mut m = Rec::load(&dir.join(rec2_file), &dir.join("rec_dict.txt"))?;
+            m.color = rec_model.color.clone();
+            m.height = rec_model.height;
+            m.max_w = rec_model.max_w;
+            m.batch = rec_model.batch;
+            Some(m)
+        } else {
+            None
+        };
+        Ok(Self {
+            det: Det::load(&dir.join("det.onnx"))?,
+            rec: rec_model,
+            rec2,
+            cfg,
+        })
     }
 
     pub fn read(&mut self, img: &Img) -> Result<Page> {
         let t0 = Instant::now();
-        let mut boxes = self.det.boxes(img, &self.cfg.det)?;
-        if boxes.is_empty() && img.h <= 200 && img.w * 2 >= 3 * img.h {
+        let mut work = img.clone();
+        let mut tf = IDENTITY;
+        let mut rotation = 0i32;
+        let mut boxes = self.det.boxes(&work, &self.cfg.det)?;
+        if boxes.is_empty() && work.h <= 200 && work.w * 2 >= 3 * work.h {
             // A small, line-shaped image: read the whole image as one line.
-            let (w, h) = (img.w as f32 - 1.0, img.h as f32 - 1.0);
+            let (w, h) = (work.w as f32 - 1.0, work.h as f32 - 1.0);
             boxes = vec![[[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]]];
+        }
+        let mut skew = 0.0f32;
+        if self.cfg.ori.enabled {
+            let k = self.sideways(&work, &boxes)?;
+            if k != 0 {
+                tf = geom::mat_mul(&geom::rot90_matrix(k, work.h, work.w), &tf);
+                work = geom::rot90_k(&work, k);
+                boxes = self.det.boxes(&work, &self.cfg.det)?;
+                rotation = if k == -1 { 90 } else { 270 };
+            }
+            skew = layout::page_skew(&boxes);
+            if skew.abs() >= self.cfg.ori.deskew_above {
+                if let Some((straight, m)) = geom::deskew(&work, skew) {
+                    tf = geom::mat_mul(&m, &tf);
+                    work = straight;
+                    boxes = self.det.boxes(&work, &self.cfg.det)?;
+                }
+            }
         }
         let det_ms = t0.elapsed().as_secs_f32() * 1000.0;
         let t1 = Instant::now();
-        let page = self.page(img, boxes)?;
+        let mut page = self.page(&work, boxes)?;
+        if self.cfg.ori.enabled && rotation == 0 && self.upside_down(&work, &page)? {
+            tf = geom::mat_mul(&geom::rot90_matrix(2, work.h, work.w), &tf);
+            work = geom::flip180(&work);
+            boxes = self.det.boxes(&work, &self.cfg.det)?;
+            page = self.page(&work, boxes)?;
+            rotation = 180;
+        }
         let rec_ms = t1.elapsed().as_secs_f32() * 1000.0;
 
+        let back = geom::invert(&tf).unwrap_or(IDENTITY);
         let hmed = layout::line_height(&page.boxes);
         let mut lines = Vec::new();
         let mut rows_text = Vec::new();
@@ -174,25 +283,43 @@ impl Engine {
                     continue;
                 }
                 parts.push(t.clone());
+                let mapped: Vec<[f32; 2]> = page.boxes[i]
+                    .iter()
+                    .map(|&p| {
+                        let q = geom::apply(&back, p);
+                        [round1(q[0]), round1(q[1])]
+                    })
+                    .collect();
                 lines.push(Line {
                     text: t,
                     confidence: (conf * 10000.0).round() / 10000.0,
                     row: ri,
-                    box_: page.boxes[i].iter().map(|p| [round1(p[0]), round1(p[1])]).collect(),
+                    box_: mapped,
                 });
             }
             if !parts.is_empty() {
                 rows_text.push(parts.join(" "));
             }
         }
+        let straightened = if skew.abs() >= self.cfg.ori.deskew_above {
+            skew
+        } else {
+            0.0
+        };
         Ok(Page {
             text: rows_text.join("\n"),
             lines,
-            timing: Timing { det_ms, rec_ms, n_lines: page.rec.len() },
+            text_angle: round2(page.angle + straightened),
+            rotation,
+            timing: Timing {
+                det_ms,
+                rec_ms,
+                n_lines: page.rec.len(),
+            },
         })
     }
 
-    fn page(&mut self, img: &Img, boxes: Vec<Quad>) -> Result<PageInner> {
+    fn page(&self, img: &Img, boxes: Vec<Quad>) -> Result<PageInner> {
         let groups: Vec<Vec<Quad>> = boxes
             .iter()
             .map(|b| split_one(img, b, self.cfg.split_gap))
@@ -203,8 +330,12 @@ impl Engine {
             .map(|(b, g)| g.len() > 1 || g[0] != *b)
             .collect();
         let pieces: Vec<Quad> = groups.iter().flatten().copied().collect();
-        let whole: Vec<Quad> =
-            boxes.iter().zip(changed.iter()).filter(|(_, c)| **c).map(|(b, _)| *b).collect();
+        let whole: Vec<Quad> = boxes
+            .iter()
+            .zip(changed.iter())
+            .filter(|(_, c)| **c)
+            .map(|(b, _)| *b)
+            .collect();
         let mut all = pieces.clone();
         all.extend(whole);
         let res = self.read_boxes(img, &all)?;
@@ -236,23 +367,130 @@ impl Engine {
             final_boxes.extend(g.iter().copied());
             out.extend(r.iter().cloned());
         }
+        let angle = layout::page_skew(&final_boxes);
         let texts: Vec<String> = out.iter().map(|x| x.0.clone()).collect();
         let rows = layout::reading_order(&final_boxes, Some(&texts), &self.cfg.cols);
         Ok(PageInner {
             rows,
+            angle,
             rec: out.into_iter().map(|(t, c, _)| (t, c)).collect(),
             boxes: final_boxes,
         })
     }
 
-    fn read_boxes(&self, img: &Img, boxes: &[Quad]) -> Result<Vec<(String, f32, Vec<crate::rec::CharInfo>)>> {
-        let crops: Vec<Img> = boxes.iter().map(|b| self.rec.crop_line(img, b, 1)).collect();
-        self.rec.recognize(&crops)
+    /// Recognise every box. A box taller than wide is either a vertical run of
+    /// text or one tall character under stacked marks, so it is read as cut and
+    /// turned both ways, and the most confident reading kept. Lines whose
+    /// reading mixes Latin into Thai words are read again by `rec2`.
+    fn read_boxes(&self, img: &Img, boxes: &[Quad]) -> Result<Vec<(String, f32, Vec<CharInfo>)>> {
+        let raw: Vec<Img> = boxes.iter().map(|b| rec::crop_line_raw(img, b)).collect();
+        let tall: Vec<usize> = (0..raw.len())
+            .filter(|&n| raw[n].h as f32 >= 1.5 * raw[n].w.max(1) as f32)
+            .collect();
+        let mut all = raw.clone();
+        for &n in &tall {
+            all.push(geom::rot90(&raw[n]));
+        }
+        for &n in &tall {
+            all.push(geom::rot90_cw(&raw[n]));
+        }
+        let res = self.rec.recognize(&all)?;
+        let mut out: Vec<(String, f32, Vec<CharInfo>)> = res[..raw.len()].to_vec();
+        for (j, &n) in tall.iter().enumerate() {
+            for alt in [&res[raw.len() + j], &res[raw.len() + tall.len() + j]] {
+                if alt.1 > out[n].1 {
+                    out[n] = (alt.0.clone(), alt.1, Vec::new());
+                }
+            }
+        }
+        if let Some(rec2) = &self.rec2 {
+            let sus: Vec<usize> = (0..out.len())
+                .filter(|&n| !out[n].2.is_empty() && mixed(&out[n].0) >= self.cfg.rec2_min_mixed)
+                .collect();
+            if !sus.is_empty() {
+                let crops: Vec<Img> = sus.iter().map(|&n| raw[n].clone()).collect();
+                let alts = rec2.recognize(&crops)?;
+                for (k, &n) in sus.iter().enumerate() {
+                    if mixed(&alts[k].0) < mixed(&out[n].0) {
+                        out[n] = alts[k].clone();
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// `_sideways`: the `rot90` k that turns a sideways page upright, 0 if it
+    /// is not sideways. Most text lines run vertically; the direction is
+    /// whichever way the longest vertical lines read with more confidence.
+    fn sideways(&self, img: &Img, boxes: &[Quad]) -> Result<i32> {
+        let votes: Vec<i32> = boxes.iter().map(|b| vertical(b, 2.0)).collect();
+        let vert: Vec<&Quad> = boxes
+            .iter()
+            .zip(votes.iter())
+            .filter(|(_, v)| **v == 1)
+            .map(|(b, _)| b)
+            .collect();
+        if vert.len() < 3 || vert.len() <= votes.iter().filter(|v| **v == -1).count() {
+            return Ok(0);
+        }
+        let mut vert = vert.clone();
+        vert.sort_by(|a, b| dist(b[0], b[3]).total_cmp(&dist(a[0], a[3])));
+        let sample = self.cfg.ori.sample.min(vert.len());
+        let crops: Vec<Img> = vert[..sample]
+            .iter()
+            .map(|b| rec::crop_line_raw(img, b))
+            .collect();
+        let mut all = Vec::with_capacity(2 * sample);
+        all.extend(crops.iter().map(geom::rot90));
+        all.extend(crops.iter().map(geom::rot90_cw));
+        let res = self.rec.recognize(&all)?;
+        let ccw: f32 = res[..sample].iter().map(|r| r.1).sum();
+        let cw: f32 = res[sample..].iter().map(|r| r.1).sum();
+        Ok(if ccw > cw { 1 } else { -1 })
+    }
+
+    /// `_upside_down`: only for a page that reads badly, do its longest lines
+    /// read better turned 180 degrees?
+    fn upside_down(&self, img: &Img, page: &PageInner) -> Result<bool> {
+        let confs: Vec<f32> = page
+            .rec
+            .iter()
+            .filter(|(t, _)| t.chars().count() >= 2)
+            .map(|(_, c)| *c)
+            .collect();
+        if confs.len() < 3 {
+            return Ok(false);
+        }
+        let mut c = confs.clone();
+        if geom::median(&mut c) >= self.cfg.ori.flip_below {
+            return Ok(false);
+        }
+        let mut idx: Vec<usize> = (0..page.boxes.len())
+            .filter(|&i| vertical(&page.boxes[i], 2.0) == -1)
+            .collect();
+        idx.sort_by(|&a, &b| {
+            dist(page.boxes[b][0], page.boxes[b][1])
+                .total_cmp(&dist(page.boxes[a][0], page.boxes[a][1]))
+        });
+        idx.truncate(self.cfg.ori.sample);
+        if idx.len() < 3 {
+            return Ok(false);
+        }
+        let up: f32 = idx.iter().map(|&i| page.rec[i].1).sum::<f32>() / idx.len() as f32;
+        let crops: Vec<Img> = idx
+            .iter()
+            .map(|&i| geom::flip180(&rec::crop_line_raw(img, &page.boxes[i])))
+            .collect();
+        let res = self.rec.recognize(&crops)?;
+        let flipped: f32 = res.iter().map(|r| r.1).sum::<f32>() / res.len() as f32;
+        Ok(flipped > up + self.cfg.ori.flip_margin)
     }
 }
 
 struct PageInner {
     rows: Vec<Vec<usize>>,
+    angle: f32,
     rec: Vec<(String, f32)>,
     boxes: Vec<Quad>,
 }
@@ -261,20 +499,26 @@ fn round1(v: f32) -> f32 {
     (v * 10.0).round() / 10.0
 }
 
+fn round2(v: f32) -> f32 {
+    (v * 100.0).round() / 100.0
+}
+
 /// Cut one detected line where it has a blank stretch at least `ratio` line
 /// heights wide, and trim such a stretch off either end.
 fn split_one(img: &Img, b: &Quad, ratio: f32) -> Vec<Quad> {
     if ratio <= 0.0 {
         return vec![*b];
     }
-    let crop = crate::rec::crop_line_raw(img, b);
+    let crop = rec::crop_line_raw(img, b);
     let (h, w) = (crop.h, crop.w);
     if w < 4 * h || h < 4 {
         return vec![*b];
     }
     let g = geom::bgr_to_gray(&crop);
     let flat = geom::flatten(&g, w, h);
-    let ink: Vec<bool> = (0..w).map(|x| (0..h).any(|y| flat[y * w + x] < 128)).collect();
+    let ink: Vec<bool> = (0..w)
+        .map(|x| (0..h).any(|y| flat[y * w + x] < 128))
+        .collect();
     let mut segs: Vec<(usize, usize)> = Vec::new();
     let mut start: Option<usize> = None;
     let mut blank = 0usize;
@@ -329,7 +573,8 @@ pub fn default_model_dir() -> PathBuf {
 }
 
 pub fn load_image(path: &Path) -> Result<Img> {
-    let dynimg = image::open(path).with_context(|| format!("cannot read image {}", path.display()))?;
+    let dynimg =
+        image::open(path).with_context(|| format!("cannot read image {}", path.display()))?;
     let rgb = dynimg.to_rgb8();
     let (w, h) = (rgb.width() as usize, rgb.height() as usize);
     let mut out = Img::new(w, h, 3);

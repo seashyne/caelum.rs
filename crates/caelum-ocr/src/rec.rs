@@ -39,26 +39,23 @@ impl Rec {
             .with_context(|| format!("loading {}", path.display()))?
             .into_optimized()?
             .into_runnable()?;
-        let text = std::fs::read_to_string(dict)
-            .with_context(|| format!("reading {}", dict.display()))?;
+        let text =
+            std::fs::read_to_string(dict).with_context(|| format!("reading {}", dict.display()))?;
         let mut chars = vec![String::new()];
-        chars.extend(text.split('\n').filter(|l| !l.is_empty()).map(|s| s.to_string()));
+        chars.extend(
+            text.split('\n')
+                .filter(|l| !l.is_empty())
+                .map(|s| s.to_string()),
+        );
         chars.push(" ".into());
-        Ok(Self { plan, chars, height: 48, max_w: 3200, batch: 16, color: "flatten".into() })
-    }
-
-    /// Perspective-rectify one quad into a line image, turning a vertical run
-    /// of text so it reads horizontally (`crop_line`).
-    pub fn crop_line(&self, img: &Img, box_: &Quad, turn: i32) -> Img {
-        let out = crop_line_raw(img, box_);
-        if turn != 0 && out.h as f32 / out.w.max(1) as f32 >= 1.5 {
-            let turned = geom::rot90(&out);
-            if turn < 0 {
-                return geom::rot90(&geom::rot90(&geom::rot90(&turned)));
-            }
-            return turned;
-        }
-        out
+        Ok(Self {
+            plan,
+            chars,
+            height: 48,
+            max_w: 3200,
+            batch: 16,
+            color: "flatten".into(),
+        })
     }
 
     /// What a crop looks like before recognition (`prep_crop`, colour "flatten").
@@ -93,15 +90,20 @@ impl Rec {
                 }
             })
             .collect();
-        let ratios: Vec<f32> =
-            prepared.iter().map(|c| c.w as f32 / c.h.max(1) as f32).collect();
+        let ratios: Vec<f32> = prepared
+            .iter()
+            .map(|c| c.w as f32 / c.h.max(1) as f32)
+            .collect();
         let mut order: Vec<usize> = (0..prepared.len()).collect();
         order.sort_by(|&a, &b| ratios[a].total_cmp(&ratios[b]));
         let mut out = vec![(String::new(), 0.0f32, Vec::new()); prepared.len()];
         for chunk in order.chunks(self.batch.max(1)) {
             let w = self
                 .max_w
-                .min((h as f32 * chunk.iter().map(|&i| ratios[i]).fold(0.0, f32::max)).ceil() as usize)
+                .min(
+                    (h as f32 * chunk.iter().map(|&i| ratios[i]).fold(0.0, f32::max)).ceil()
+                        as usize,
+                )
                 .max(16);
             let n = chunk.len();
             let mut batch = vec![0f32; n * 3 * h * w];
@@ -183,16 +185,26 @@ impl Rec {
             t = end;
         }
         let text: String = chars.iter().map(|c| c.ch.as_str()).collect();
-        let conf = if probs.is_empty() { 0.0 } else { probs.iter().sum::<f32>() / probs.len() as f32 };
+        let conf = if probs.is_empty() {
+            0.0
+        } else {
+            probs.iter().sum::<f32>() / probs.len() as f32
+        };
         (text, conf, chars)
     }
 }
 
-/// Perspective-rectify one quad, without turning it (`crop_line(..., turn=0)`).
+/// Perspective-rectify one quad, without turning it (`crop_line(img, b, turn=0)`
+/// in the Python runtime).
 pub fn crop_line_raw(img: &Img, box_: &Quad) -> Img {
     let w = geom::quad_w(box_).max(1.0) as usize;
     let h = geom::quad_h(box_).max(1.0) as usize;
-    let dst: Quad = [[0.0, 0.0], [w as f32, 0.0], [w as f32, h as f32], [0.0, h as f32]];
+    let dst: Quad = [
+        [0.0, 0.0],
+        [w as f32, 0.0],
+        [w as f32, h as f32],
+        [0.0, h as f32],
+    ];
     let Some(m) = geom::homography(box_, &dst) else {
         return Img::new(1, 1, 3);
     };

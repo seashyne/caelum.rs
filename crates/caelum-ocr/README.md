@@ -41,6 +41,12 @@ that has that runtime's dependencies (openvino/onnxruntime, opencv, pyclipper).
 | page | lines (py / rs) | CER (rs vs py) |
 | :--- | :---: | :---: |
 | printed book page, single column | 35 / 35 | **0.0063** |
+| same page, turned 90° clockwise | 35 / 35 | **0.0063** |
+| same page, turned 90° counter-clockwise | 35 / 35 | **0.0063** |
+| same page, upside down | 35 / 35 | **0.0063** |
+| same page, skewed 3° | 35 / 35 | **0.0078** |
+| same page, skewed -4° | 35 / 35 | **0.0097** |
+| same page, skewed 1° (below `deskew_above`) | 35 / 35 | **0.0034** |
 | same page, boxed copy (right half) | 33 / 32 | 0.0196 |
 | two-column page (two copies side by side) | 70 / 70 | **0.0080** |
 | figure: page and its boxed copy | 66 / 66 | 0.0295 |
@@ -79,6 +85,15 @@ plan is built once and accepts any batch width.
 - The line filter (`drop_below`, `min_chars`, the digit and Latin exceptions,
   `invalid_share`), `fix_scripts`, `decimal_comma`, `canonical` (NFC, mark
   order, sara am, legacy PUA glyphs).
+- Orientation: `_sideways` turns a page lying on its side upright by whichever
+  direction the longest lines read with more confidence; `_upside_down` tries
+  180° only on a page whose median line confidence is below `flip_below`;
+  `_deskew` rotates by the median line angle when it is at least
+  `deskew_above`, grows the canvas to fit and fills the new area with the
+  page's own border colour. Boxes are mapped back through every transform, and
+  `text_angle` / `rotation` report what was done.
+- `rec2` (loopless Thai faces): lines whose reading mixes Latin letters into
+  Thai words are read again by the second recognizer and kept if they mix less.
 - Reading order: the XY-cut column pass (`_blocks`, `_banded_columns`,
   `_next_to`), the prose test, the list guard (`_list_pair`, `_start_rep`), the
   numbered-across test, and rows by vertical overlap in the deskewed frame. The
@@ -88,14 +103,12 @@ plan is built once and accepts any batch width.
 
 ## Not ported yet
 
-These are the Python runtime's quality stages; without them the port matches on
-single-column printed pages and can differ on the rest:
+These are the Python runtime's remaining quality stages; without them the port
+can differ on pages that need them:
 
-- Orientation (`_sideways`, `_upside_down`, deskew) — the page must be upright.
-- Floating-mark attachment (`_attach_marks`), `rec2` (loopless Thai fonts), and
-  `judge9` (old-style ๙ read as ๕).
-- Word boxes, `dropped` reasons, `text_angle`/`rotation`, dewarp, `paragraphs`,
-  `thai_no_space`.
+- Floating-mark attachment (`_attach_marks`) and `judge9` (old-style ๙ read as
+  ๕).
+- Word boxes, `dropped` reasons, dewarp, `paragraphs`, `thai_no_space`.
 
 ## CI
 

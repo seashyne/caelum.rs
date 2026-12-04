@@ -19,7 +19,12 @@ pub struct Img {
 
 impl Img {
     pub fn new(w: usize, h: usize, c: usize) -> Self {
-        Self { w, h, c, data: vec![0; w * h * c] }
+        Self {
+            w,
+            h,
+            c,
+            data: vec![0; w * h * c],
+        }
     }
 
     #[inline]
@@ -74,8 +79,8 @@ pub fn resize_linear(img: &Img, nw: usize, nh: usize) -> Img {
                 let p10 = at(img, x0 as isize + 1, y0 as isize, ch);
                 let p01 = at(img, x0 as isize, y0 as isize + 1, ch);
                 let p11 = at(img, x0 as isize + 1, y0 as isize + 1, ch);
-                let v = (p00 * (1.0 - wx) + p10 * wx) * (1.0 - wy)
-                    + (p01 * (1.0 - wx) + p11 * wx) * wy;
+                let v =
+                    (p00 * (1.0 - wx) + p10 * wx) * (1.0 - wy) + (p01 * (1.0 - wx) + p11 * wx) * wy;
                 out.px_mut(x, y)[ch] = v.round().clamp(0.0, 255.0) as u8;
             }
         }
@@ -220,9 +225,7 @@ fn convex_hull(pts: &[Pt]) -> Vec<Pt> {
     if p.len() < 3 {
         return p;
     }
-    let cross = |o: Pt, a: Pt, b: Pt| {
-        (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
-    };
+    let cross = |o: Pt, a: Pt, b: Pt| (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
     let mut lo: Vec<Pt> = Vec::new();
     for &pt in &p {
         while lo.len() >= 2 && cross(lo[lo.len() - 2], lo[lo.len() - 1], pt) <= 0.0 {
@@ -438,5 +441,220 @@ pub fn flatten(g: &[u8], w: usize, h: usize) -> Vec<u8> {
         }
     }
     let hi = (hi as f32).max(24.0);
-    d.iter().map(|&v| (255.0 - (v as f32 * (255.0 / hi)).min(255.0)).round() as u8).collect()
+    d.iter()
+        .map(|&v| (255.0 - (v as f32 * (255.0 / hi)).min(255.0)).round() as u8)
+        .collect()
+}
+
+/// `cv2.getRotationMatrix2D(center, angle, 1.0)`: the 2x3 affine, as 3x3.
+pub fn rotation_matrix2d(cx: f32, cy: f32, angle_deg: f32) -> [f32; 9] {
+    let a = angle_deg.to_radians();
+    let (sin, cos) = a.sin_cos();
+    [
+        cos,
+        sin,
+        (1.0 - cos) * cx - sin * cy,
+        -sin,
+        cos,
+        sin * cx + (1.0 - cos) * cy,
+        0.0,
+        0.0,
+        1.0,
+    ]
+}
+
+pub fn mat_mul(a: &[f32; 9], b: &[f32; 9]) -> [f32; 9] {
+    let mut out = [0f32; 9];
+    for r in 0..3 {
+        for c in 0..3 {
+            out[r * 3 + c] = (0..3).map(|k| a[r * 3 + k] * b[k * 3 + c]).sum();
+        }
+    }
+    out
+}
+
+pub fn apply(m: &[f32; 9], p: Pt) -> Pt {
+    let w = m[6] * p[0] + m[7] * p[1] + m[8];
+    [
+        (m[0] * p[0] + m[1] * p[1] + m[2]) / w,
+        (m[3] * p[0] + m[4] * p[1] + m[5]) / w,
+    ]
+}
+
+/// 3x3 map from an image of `shape` to `np.rot90(image, k)` coordinates.
+pub fn rot90_matrix(k: i32, h: usize, w: usize) -> [f32; 9] {
+    match k {
+        1 => [0.0, 1.0, 0.0, -1.0, 0.0, w as f32 - 1.0, 0.0, 0.0, 1.0],
+        -1 => [0.0, -1.0, h as f32 - 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        _ => [
+            -1.0,
+            0.0,
+            w as f32 - 1.0,
+            0.0,
+            -1.0,
+            h as f32 - 1.0,
+            0.0,
+            0.0,
+            1.0,
+        ],
+    }
+}
+
+/// `np.rot90(img, -1)`: clockwise.
+pub fn rot90_cw(img: &Img) -> Img {
+    let mut out = Img::new(img.h, img.w, img.c);
+    for y in 0..img.h {
+        for x in 0..img.w {
+            let nx = img.h - 1 - y;
+            let ny = x;
+            let src = img.px(x, y).to_vec();
+            out.px_mut(nx, ny).copy_from_slice(&src);
+        }
+    }
+    out
+}
+
+pub fn rot90_k(img: &Img, k: i32) -> Img {
+    match k {
+        1 => rot90(img),
+        -1 => rot90_cw(img),
+        _ => flip180(img),
+    }
+}
+
+/// `img[::-1, ::-1]`: a 180-degree turn.
+pub fn flip180(img: &Img) -> Img {
+    let mut out = Img::new(img.w, img.h, img.c);
+    for y in 0..img.h {
+        for x in 0..img.w {
+            let src = img.px(img.w - 1 - x, img.h - 1 - y).to_vec();
+            out.px_mut(x, y).copy_from_slice(&src);
+        }
+    }
+    out
+}
+
+/// `cv2.warpAffine(..., INTER_CUBIC, BORDER_CONSTANT, borderValue=fill)` given
+/// the destination-to-source matrix.
+pub fn warp_affine_cubic(img: &Img, inv: &[f32; 9], nw: usize, nh: usize, fill: [u8; 3]) -> Img {
+    let mut out = Img::new(nw, nh, img.c);
+    for y in 0..nh {
+        let dy = y as f32 + 0.5;
+        for x in 0..nw {
+            let dx = x as f32 + 0.5;
+            let sx = inv[0] * dx + inv[1] * dy + inv[2] - 0.5;
+            let sy = inv[3] * dx + inv[4] * dy + inv[5] - 0.5;
+            let (x0, y0) = (sx.floor() as isize, sy.floor() as isize);
+            let (fx, fy) = (sx - x0 as f32, sy - y0 as f32);
+            let wx: [f32; 4] = [cubic(1.0 + fx), cubic(fx), cubic(1.0 - fx), cubic(2.0 - fx)];
+            let wy: [f32; 4] = [cubic(1.0 + fy), cubic(fy), cubic(1.0 - fy), cubic(2.0 - fy)];
+            for ch in 0..img.c {
+                let mut acc = 0.0;
+                for (j, &vy) in wy.iter().enumerate() {
+                    let yy = y0 - 1 + j as isize;
+                    let mut row = 0.0;
+                    for (i, &vx) in wx.iter().enumerate() {
+                        let xx = x0 - 1 + i as isize;
+                        let v = if xx < 0 || yy < 0 || xx >= img.w as isize || yy >= img.h as isize
+                        {
+                            fill[ch.min(2)] as f32
+                        } else {
+                            img.data[(yy as usize * img.w + xx as usize) * img.c + ch] as f32
+                        };
+                        row += v * vx;
+                    }
+                    acc += row * vy;
+                }
+                out.px_mut(x, y)[ch] = acc.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// `_deskew`: rotate so lines leaning by `angle` degrees run level, canvas
+/// grown to fit, new area filled with the page's own border colour.
+pub fn deskew(img: &Img, angle: f32) -> Option<(Img, [f32; 9])> {
+    let (w, h) = (img.w as f32, img.h as f32);
+    let mut m = rotation_matrix2d(w / 2.0, h / 2.0, angle);
+    let c = m[0].abs();
+    let s = m[1].abs();
+    let nw = (h * s + w * c).round() as usize;
+    let nh = (h * c + w * s).round() as usize;
+    m[2] += nw as f32 / 2.0 - w / 2.0;
+    m[5] += nh as f32 / 2.0 - h / 2.0;
+    // border colour: the median of the page's own edge pixels
+    let mut edge: Vec<[f32; 3]> = Vec::new();
+    for x in 0..img.w {
+        for y in [0, img.h - 1] {
+            let p = img.px(x, y);
+            edge.push([p[0] as f32, p[1] as f32, p[2] as f32]);
+        }
+    }
+    for y in 0..img.h {
+        for x in [0, img.w - 1] {
+            let p = img.px(x, y);
+            edge.push([p[0] as f32, p[1] as f32, p[2] as f32]);
+        }
+    }
+    let mut fill = [0u8; 3];
+    for ch in 0..3 {
+        let mut v: Vec<f32> = edge.iter().map(|p| p[ch]).collect();
+        fill[ch] = median(&mut v) as u8;
+    }
+    let inv = invert(&m)?;
+    Some((warp_affine_cubic(img, &inv, nw, nh, fill), m))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ramp(w: usize, h: usize) -> Img {
+        let mut img = Img::new(w, h, 3);
+        for y in 0..h {
+            for x in 0..w {
+                let p = img.px_mut(x, y);
+                p[0] = x as u8;
+                p[1] = y as u8;
+                p[2] = 7;
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn rot90_matrix_maps_pixels_like_rot90() {
+        let (w, h) = (5usize, 3usize);
+        let src = ramp(w, h);
+        for k in [-1, 1, 2] {
+            let out = rot90_k(&src, k);
+            let m = rot90_matrix(k, h, w);
+            for y in 0..h {
+                for x in 0..w {
+                    let d = apply(&m, [x as f32, y as f32]);
+                    let (nx, ny) = (d[0].round() as usize, d[1].round() as usize);
+                    assert_eq!(out.px(nx, ny), src.px(x, y), "k={k} at ({x},{y})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_quarter_turns_are_a_half_turn() {
+        let src = ramp(5, 3);
+        let twice = rot90_k(&rot90_k(&src, 1), 1);
+        let half = flip180(&src);
+        assert_eq!((twice.w, twice.h), (half.w, half.h));
+        assert_eq!(twice.data, half.data);
+    }
+
+    #[test]
+    fn deskew_by_zero_keeps_the_page() {
+        let src = ramp(6, 4);
+        let (out, m) = deskew(&src, 0.0).expect("invertible");
+        assert_eq!((out.w, out.h), (src.w, src.h));
+        assert_eq!(m, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(out.data, src.data);
+    }
 }
