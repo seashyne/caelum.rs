@@ -8,6 +8,7 @@ mod det;
 mod engine;
 mod geom;
 mod layout;
+mod nine;
 mod rec;
 mod text;
 mod thai;

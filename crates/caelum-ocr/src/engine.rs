@@ -1,7 +1,7 @@
 //! The page pipeline: detect, orient, split merged lines, read, filter, order,
 //! join — the order `LineOCR.read` uses.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -11,6 +11,7 @@ use serde::Serialize;
 use crate::det::{Det, DetCfg};
 use crate::geom::{self, Img, Pt, Quad};
 use crate::layout::{self, ColsRules};
+use crate::nine::{self, Judge9};
 use crate::rec::{self, CharInfo, Rec};
 use crate::text::{self, RecCfg};
 
@@ -73,6 +74,7 @@ pub struct Engine {
     det: Det,
     rec: Rec,
     rec2: Option<Rec>,
+    judge9: Option<Judge9>,
     cfg: Cfg,
 }
 
@@ -265,10 +267,23 @@ impl Engine {
         } else {
             None
         };
+        // judge9: old-style ๙ read as ๕, from a window around each ๕
+        let judge9_file = user
+            .get("judge9")
+            .and_then(|j| j.get("file"))
+            .and_then(|f| f.as_str())
+            .unwrap_or("");
+        let judge9 = if !judge9_file.is_empty() && dir.join(judge9_file).exists() {
+            let threshold = json_f32(&user, &["judge9", "threshold"]).unwrap_or(0.95);
+            Some(Judge9::load(&dir.join(judge9_file), threshold)?)
+        } else {
+            None
+        };
         Ok(Self {
             det: Det::load(&dir.join("det.onnx"))?,
             rec: rec_model,
             rec2,
+            judge9,
             cfg,
         })
     }
@@ -316,6 +331,11 @@ impl Engine {
         if self.cfg.marks.enabled {
             absorbed = self.attach_marks(&work, &mut page)?;
         }
+        let nine = if self.judge9.is_some() {
+            self.nine_pass(&work, &page, &absorbed)?
+        } else {
+            HashMap::new()
+        };
         let rec_ms = t1.elapsed().as_secs_f32() * 1000.0;
 
         let back = geom::invert(&tf).unwrap_or(IDENTITY);
@@ -325,7 +345,7 @@ impl Engine {
         for (ri, row) in page.rows.iter().enumerate() {
             let mut parts = Vec::new();
             for &i in row {
-                let (raw, conf) = &page.rec[i];
+                let (raw, conf, _) = &page.rec[i];
                 let mut t = text::clean(raw);
                 if self.cfg.decimal_comma {
                     t = text::decimal_comma(&t);
@@ -336,6 +356,15 @@ impl Engine {
                 }
                 if absorbed.contains(&i) {
                     continue;
+                }
+                if let Some((raw9, _)) = nine.get(&i) {
+                    let mut new = text::clean(raw9);
+                    if self.cfg.decimal_comma {
+                        new = text::decimal_comma(&new);
+                    }
+                    if nine::only_nines(&t, &new) {
+                        t = new;
+                    }
                 }
                 parts.push(t.clone());
                 let mapped: Vec<[f32; 2]> = page.boxes[i]
@@ -428,7 +457,7 @@ impl Engine {
         Ok(PageInner {
             rows,
             angle,
-            rec: out.into_iter().map(|(t, c, _)| (t, c)).collect(),
+            rec: out,
             boxes: final_boxes,
         })
     }
@@ -623,7 +652,7 @@ impl Engine {
                 }
             }
             page.boxes[*a] = *b;
-            page.rec[*a] = (r.0.clone(), r.1);
+            page.rec[*a] = r.clone();
             done.insert(*a);
         }
         Ok(owner
@@ -631,6 +660,57 @@ impl Engine {
             .enumerate()
             .filter_map(|(j, a)| a.filter(|a| done.contains(a)).map(|_| j))
             .collect())
+    }
+
+    /// `_nine_pass`: lines holding a ๕ that the judge takes for an old-style
+    /// ๙, as {line: (raw text, characters) with those ๕ changed to ๙}. Only a
+    /// ๕ can change, and only when the line's characters still spell its text.
+    fn nine_pass(
+        &self,
+        img: &Img,
+        page: &PageInner,
+        skip: &HashSet<usize>,
+    ) -> Result<HashMap<usize, (String, Vec<CharInfo>)>> {
+        let Some(judge) = &self.judge9 else {
+            return Ok(HashMap::new());
+        };
+        let mut at: Vec<(usize, usize)> = Vec::new();
+        let mut wins: Vec<Vec<f32>> = Vec::new();
+        for (i, (t, _, ch)) in page.rec.iter().enumerate() {
+            if skip.contains(&i) || !t.contains('๕') || ch.is_empty() {
+                continue;
+            }
+            if ch.iter().map(|c| c.ch.as_str()).collect::<String>() != *t {
+                continue;
+            }
+            let line = rec::crop_line_raw(img, &page.boxes[i]);
+            if line.h as f32 >= 1.5 * line.w.max(1) as f32 {
+                continue; // a vertical run: read turned, its places are not these
+            }
+            for (k, c) in ch.iter().enumerate() {
+                if c.ch == "๕" {
+                    at.push((i, k));
+                    wins.push(nine::window(&line, c.x0, c.x1));
+                }
+            }
+        }
+        let mut out: HashMap<usize, (String, Vec<CharInfo>)> = HashMap::new();
+        for b in (0..at.len()).step_by(64) {
+            let end = (b + 64).min(at.len());
+            let probs = judge.run(&wins[b..end])?;
+            for ((i, k), p) in at[b..end].iter().zip(probs) {
+                if p >= judge.threshold {
+                    let mut ch = match out.get(i) {
+                        Some((_, c)) => c.clone(),
+                        None => page.rec[*i].2.clone(),
+                    };
+                    ch[*k].ch = "๙".into();
+                    let text: String = ch.iter().map(|c| c.ch.as_str()).collect();
+                    out.insert(*i, (text, ch));
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Recognise every box. A box taller than wide is either a vertical run of
@@ -711,8 +791,8 @@ impl Engine {
         let confs: Vec<f32> = page
             .rec
             .iter()
-            .filter(|(t, _)| t.chars().count() >= 2)
-            .map(|(_, c)| *c)
+            .filter(|(t, _, _)| t.chars().count() >= 2)
+            .map(|(_, c, _)| *c)
             .collect();
         if confs.len() < 3 {
             return Ok(false);
@@ -746,7 +826,7 @@ impl Engine {
 struct PageInner {
     rows: Vec<Vec<usize>>,
     angle: f32,
-    rec: Vec<(String, f32)>,
+    rec: Vec<(String, f32, Vec<CharInfo>)>,
     boxes: Vec<Quad>,
 }
 

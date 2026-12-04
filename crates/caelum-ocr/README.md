@@ -100,6 +100,10 @@ plan is built once and accepts any batch width.
   typeface floats its marks, so every other line grows by the median reach too.
   A re-read is kept only if it changes no digit and, unless the page floats its
   marks, no letter either; absorbed boxes are skipped like fragments.
+- `judge9` (old-style ๙ read as ๕): for each ๕ in a line that still spells its
+  own characters, a 48x80 grey window centred on the character is classified by
+  `judge9.onnx`; at or above `threshold` the character becomes ๙. Only a ๕ can
+  change, and the line's text is replaced only if nothing else did.
 - Reading order: the XY-cut column pass (`_blocks`, `_banded_columns`,
   `_next_to`), the prose test, the list guard (`_list_pair`, `_start_rep`), the
   numbered-across test, and rows by vertical overlap in the deskewed frame. The
@@ -112,8 +116,8 @@ plan is built once and accepts any batch width.
 These are the Python runtime's remaining quality stages; without them the port
 can differ on pages that need them:
 
-- `judge9` (old-style ๙ read as ๕).
-- Word boxes, `dropped` reasons, dewarp, `paragraphs`, `thai_no_space`.
+- Word boxes, `dropped` reasons, `_fragments`, dewarp, `paragraphs`,
+  `thai_no_space`.
 
 ## CI
 
