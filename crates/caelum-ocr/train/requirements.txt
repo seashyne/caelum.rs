@@ -1,0 +1,6 @@
+torch>=2.3
+numpy
+opencv-python-headless
+pillow
+onnx
+onnxruntime

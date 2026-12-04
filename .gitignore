@@ -6,3 +6,6 @@
 *.safetensors
 .DS_Store
 Thumbs.db
+__pycache__/
+*.ipynb_checkpoints/
+crates/caelum-ocr/train/runs/

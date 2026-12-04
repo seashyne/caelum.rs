@@ -120,6 +120,17 @@ plan is built once and accepts any batch width.
   Python. The tests use the raw readings, so recognition happens before the
   order is decided.
 
+## Your own recognizer (somtum)
+
+`train/` builds a replacement for `rec.onnx` from image + transcript pairs, so
+the detector stays and the recognizer learns your domain. `train/somtum_colab.ipynb`
+is the whole loop in Colab; `train/README.md` has the manual steps.
+
+The exported model keeps the runtime contract: input `(N, 3, 48, W)`, output
+`(N, T, C)` probabilities, class 0 blank, space last, charset in `rec_dict.txt`.
+A 40-line synthetic smoke run reaches CER 0.011 through the full pipeline
+(training eval 0.0217); see `train/README.md` for why `--aug` is not optional.
+
 ## Not ported yet
 
 These are the Python runtime's remaining quality stages; without them the port
