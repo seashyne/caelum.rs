@@ -34,7 +34,8 @@ pub fn fix_scripts(text: &str) -> String {
                 j += 1;
             }
             let next_thai = j < c.len()
-                && (('\u{E01}'..='\u{E2E}').contains(&c[j]) || ('\u{E40}'..='\u{E44}').contains(&c[j]));
+                && (('\u{E01}'..='\u{E2E}').contains(&c[j])
+                    || ('\u{E40}'..='\u{E44}').contains(&c[j]));
             if prev_ok && next_thai {
                 out.push('พ');
                 i += 1;
@@ -68,8 +69,7 @@ pub fn invalid_share(text: &str) -> f32 {
         thai += 1;
         let prev = if i > 0 { c[i - 1] } else { ' ' };
         if THAI_MARKS.contains(&c[i]) {
-            let ok = is_cons(prev)
-                || (THAI_MARKS.contains(&prev) && i >= 2 && is_cons(c[i - 2]));
+            let ok = is_cons(prev) || (THAI_MARKS.contains(&prev) && i >= 2 && is_cons(c[i - 2]));
             if !ok {
                 bad += 1;
             }
@@ -180,4 +180,25 @@ pub fn drop_reason(text: &str, conf: f32, hratio: f32, cfg: &RecCfg) -> Option<&
 /// `fix_scripts(canonical(text))`, the form the filter and the output use.
 pub fn clean(text: &str) -> String {
     fix_scripts(&canonical(text))
+}
+
+/// `_digits`: the Arabic and Thai digits of a reading, in order.
+pub fn digits(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_ascii_digit() || ('๐'..='๙').contains(c))
+        .collect()
+}
+
+/// `_base`: a reading without its above/below marks (sara am as its aa) and
+/// spaces — what a floating-mark re-read must leave unchanged.
+pub fn base(text: &str) -> String {
+    text.replace('ำ', "า")
+        .chars()
+        .filter(|c| {
+            !(*c == '\u{E31}'
+                || ('\u{E34}'..='\u{E3A}').contains(c)
+                || ('\u{E47}'..='\u{E4E}').contains(c)
+                || c.is_whitespace())
+        })
+        .collect()
 }

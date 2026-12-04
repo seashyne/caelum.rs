@@ -50,8 +50,8 @@ that has that runtime's dependencies (openvino/onnxruntime, opencv, pyclipper).
 | same page, boxed copy (right half) | 33 / 32 | 0.0196 |
 | two-column page (two copies side by side) | 70 / 70 | **0.0080** |
 | figure: page and its boxed copy | 66 / 66 | 0.0295 |
-| exam sheet, dense Thai | 81 / 81 | 0.0379 |
-| handwritten note (out of model scope) | 11 / 9 | 0.2846 |
+| exam sheet, dense Thai | 81 / 81 | 0.0385 |
+| handwritten note (out of model scope) | 11 / 12 | 0.2645 |
 
 On the two-column page both runtimes read the left column to its end (35 lines)
 before the right one, so the XY-cut agrees, not just the text.
@@ -94,6 +94,12 @@ plan is built once and accepts any batch width.
   `text_angle` / `rotation` report what was done.
 - `rec2` (loopless Thai faces): lines whose reading mixes Latin letters into
   Thai words are read again by the second recognizer and kept if they mix less.
+- Floating-mark attachment (`_attach_marks`): a dropped box just above or below
+  a kept line it overlaps is absorbed into that line, the line's box grows to
+  reach the marks and is read again. When enough lines had marks attached the
+  typeface floats its marks, so every other line grows by the median reach too.
+  A re-read is kept only if it changes no digit and, unless the page floats its
+  marks, no letter either; absorbed boxes are skipped like fragments.
 - Reading order: the XY-cut column pass (`_blocks`, `_banded_columns`,
   `_next_to`), the prose test, the list guard (`_list_pair`, `_start_rep`), the
   numbered-across test, and rows by vertical overlap in the deskewed frame. The
@@ -106,8 +112,7 @@ plan is built once and accepts any batch width.
 These are the Python runtime's remaining quality stages; without them the port
 can differ on pages that need them:
 
-- Floating-mark attachment (`_attach_marks`) and `judge9` (old-style ๙ read as
-  ๕).
+- `judge9` (old-style ๙ read as ๕).
 - Word boxes, `dropped` reasons, dewarp, `paragraphs`, `thai_no_space`.
 
 ## CI

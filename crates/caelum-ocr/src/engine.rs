@@ -1,6 +1,7 @@
 //! The page pipeline: detect, orient, split merged lines, read, filter, order,
 //! join — the order `LineOCR.read` uses.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -46,6 +47,17 @@ struct OriCfg {
     deskew_above: f32,
 }
 
+struct MarksCfg {
+    enabled: bool,
+    max_gap: f32,
+    max_ext: f32,
+    max_height: f32,
+    margin: f32,
+    page_share: f32,
+    page_min: usize,
+    keep_base: bool,
+}
+
 struct Cfg {
     det: DetCfg,
     rec: RecCfg,
@@ -53,6 +65,7 @@ struct Cfg {
     decimal_comma: bool,
     cols: ColsRules,
     ori: OriCfg,
+    marks: MarksCfg,
     rec2_min_mixed: usize,
 }
 
@@ -143,6 +156,31 @@ fn mixed(text: &str) -> usize {
         .sum()
 }
 
+/// One kept line's own frame: origin, unit vectors along and across it.
+struct MarkFrame {
+    origin: Pt,
+    u: Pt,
+    v: Pt,
+    w: f32,
+    h: f32,
+}
+
+/// Box `j`'s extent in a line frame, along (`s`) and across (`t`) it.
+fn mark_proj(boxes: &[Quad], fr: &MarkFrame, j: usize) -> (f32, f32, f32, f32) {
+    let (mut s0, mut s1) = (f32::MAX, f32::MIN);
+    let (mut t0, mut t1) = (f32::MAX, f32::MIN);
+    for p in &boxes[j] {
+        let q = [p[0] - fr.origin[0], p[1] - fr.origin[1]];
+        let s = q[0] * fr.u[0] + q[1] * fr.u[1];
+        let t = q[0] * fr.v[0] + q[1] * fr.v[1];
+        s0 = s0.min(s);
+        s1 = s1.max(s);
+        t0 = t0.min(t);
+        t1 = t1.max(t);
+    }
+    (s0, s1, t0, t1)
+}
+
 impl Engine {
     pub fn load(dir: &Path) -> Result<Self> {
         let user: serde_json::Value = match std::fs::read_to_string(dir.join("config.json")) {
@@ -186,6 +224,16 @@ impl Engine {
                 flip_below: json_f32(&user, &["ori", "flip_below"]).unwrap_or(0.8),
                 flip_margin: json_f32(&user, &["ori", "flip_margin"]).unwrap_or(0.15),
                 deskew_above: json_f32(&user, &["ori", "deskew_above"]).unwrap_or(2.5),
+            },
+            marks: MarksCfg {
+                enabled: json_bool(&user, &["marks", "enabled"]).unwrap_or(true),
+                max_gap: json_f32(&user, &["marks", "max_gap"]).unwrap_or(0.35),
+                max_ext: json_f32(&user, &["marks", "max_ext"]).unwrap_or(0.9),
+                max_height: json_f32(&user, &["marks", "max_height"]).unwrap_or(0.9),
+                margin: json_f32(&user, &["marks", "margin"]).unwrap_or(0.0),
+                page_share: json_f32(&user, &["marks", "page_share"]).unwrap_or(0.25),
+                page_min: json_usize(&user, &["marks", "page_min"]).unwrap_or(3),
+                keep_base: json_bool(&user, &["marks", "keep_base"]).unwrap_or(true),
             },
             rec2_min_mixed: json_usize(&user, &["rec2", "min_mixed"]).unwrap_or(1),
         };
@@ -264,6 +312,10 @@ impl Engine {
             page = self.page(&work, boxes)?;
             rotation = 180;
         }
+        let mut absorbed = HashSet::new();
+        if self.cfg.marks.enabled {
+            absorbed = self.attach_marks(&work, &mut page)?;
+        }
         let rec_ms = t1.elapsed().as_secs_f32() * 1000.0;
 
         let back = geom::invert(&tf).unwrap_or(IDENTITY);
@@ -280,6 +332,9 @@ impl Engine {
                 }
                 let hratio = geom::quad_h(&page.boxes[i]) / hmed;
                 if text::drop_reason(&t, *conf, hratio, &self.cfg.rec).is_some() {
+                    continue;
+                }
+                if absorbed.contains(&i) {
                     continue;
                 }
                 parts.push(t.clone());
@@ -376,6 +431,206 @@ impl Engine {
             rec: out.into_iter().map(|(t, c, _)| (t, c)).collect(),
             boxes: final_boxes,
         })
+    }
+
+    /// `_attach_marks`: floating tone marks and upper vowels that the detector
+    /// boxed apart from their line are put back into it and the line is read
+    /// again. Only boxes the line filter would drop are candidates; a candidate
+    /// just above or below a kept line it overlaps is absorbed into the nearest
+    /// such line. When enough of a page's lines had marks attached, the
+    /// typeface floats its marks, so every other line grows by the median reach
+    /// too. A re-read is kept only if it changes no digit, and — unless the
+    /// page floats its marks — no letter either.
+    fn attach_marks(&self, img: &Img, page: &mut PageInner) -> Result<HashSet<usize>> {
+        let mc = &self.cfg.marks;
+        let n = page.boxes.len();
+        if n == 0 {
+            return Ok(HashSet::new());
+        }
+        let hmed_all = layout::line_height(&page.boxes);
+        let junk: Vec<bool> = (0..n)
+            .map(|i| {
+                let t = text::clean(&page.rec[i].0);
+                let hratio = geom::quad_h(&page.boxes[i]) / hmed_all;
+                text::drop_reason(&t, page.rec[i].1, hratio, &self.cfg.rec).is_some()
+            })
+            .collect();
+        if !junk.iter().any(|j| *j) || junk.iter().all(|j| *j) {
+            return Ok(HashSet::new());
+        }
+        let kept: Vec<Quad> = (0..n)
+            .filter(|i| !junk[*i])
+            .map(|i| page.boxes[i])
+            .collect();
+        let hmed = layout::line_height(&kept);
+
+        let mut frames: Vec<(usize, MarkFrame)> = Vec::new();
+        for a in 0..n {
+            if junk[a] {
+                continue;
+            }
+            let b = &page.boxes[a];
+            let wa = dist(b[0], b[1]);
+            let ha = dist(b[0], b[3]);
+            if wa >= 1.0 && ha >= 0.5 * hmed {
+                let u = [(b[1][0] - b[0][0]) / wa, (b[1][1] - b[0][1]) / wa];
+                let v = [(b[3][0] - b[0][0]) / ha, (b[3][1] - b[0][1]) / ha];
+                frames.push((
+                    a,
+                    MarkFrame {
+                        origin: b[0],
+                        u,
+                        v,
+                        w: wa,
+                        h: ha,
+                    },
+                ));
+            }
+        }
+        if frames.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut fh = vec![0.0f32; n];
+        for (a, fr) in &frames {
+            fh[*a] = fr.h;
+        }
+
+        let mut reach = vec![[0.0f32; 2]; n];
+        let mut owner: Vec<Option<usize>> = vec![None; n];
+        for j in 0..n {
+            if !junk[j] {
+                continue;
+            }
+            let mut best: Option<((f32, usize), usize, usize, f32)> = None;
+            for (a, fr) in &frames {
+                let (s0, s1, t0, t1) = mark_proj(&page.boxes, fr, j);
+                if t1 - t0 > mc.max_height * fr.h || s1.min(fr.w) - s0.max(0.0) < 0.5 * (s1 - s0) {
+                    continue;
+                }
+                let (gap, side, ext) = if t1 <= 0.5 * fr.h {
+                    ((-t1).max(0.0), 0usize, -t0)
+                } else if t0 >= 0.5 * fr.h {
+                    ((t0 - fr.h).max(0.0), 1usize, t1 - fr.h)
+                } else {
+                    continue; // across the line's middle: part of the line, not a mark
+                };
+                if gap > mc.max_gap * fr.h || ext > mc.max_ext * fr.h {
+                    continue;
+                }
+                let closer = match best {
+                    None => true,
+                    Some((key, _, _, _)) => gap < key.0 || (gap == key.0 && side < key.1),
+                };
+                if closer {
+                    best = Some(((gap, side), *a, side, ext));
+                }
+            }
+            if let Some((_, a, side, ext)) = best {
+                owner[j] = Some(a);
+                reach[a][side] = reach[a][side].max(ext);
+            }
+        }
+        if owner.iter().all(|o| o.is_none()) {
+            return Ok(HashSet::new());
+        }
+
+        let mut floating = false;
+        for side in 0..2 {
+            let lifted: Vec<usize> = frames
+                .iter()
+                .map(|(a, _)| *a)
+                .filter(|&a| reach[a][side] > 0.0)
+                .collect();
+            let need = (mc.page_share * frames.len() as f32).max(mc.page_min as f32);
+            if (lifted.len() as f32) < need {
+                continue;
+            }
+            floating = true;
+            let mut ratios: Vec<f32> = lifted.iter().map(|&a| reach[a][side] / fh[a]).collect();
+            let typ = geom::median(&mut ratios);
+            for (a, fr) in &frames {
+                if reach[*a][side] > 0.0 {
+                    continue;
+                }
+                let mut room = typ * fr.h;
+                for (b, _) in &frames {
+                    if b == a {
+                        continue;
+                    }
+                    let (s0, s1, t0, t1) = mark_proj(&page.boxes, fr, *b);
+                    if s1.min(fr.w) - s0.max(0.0) <= 0.0 {
+                        continue;
+                    }
+                    if side == 0 && t1 <= 0.5 * fr.h {
+                        room = room.min((-t1 * 0.9).max(0.0));
+                    } else if side == 1 && t0 >= 0.5 * fr.h {
+                        room = room.min(((t0 - fr.h) * 0.9).max(0.0));
+                    }
+                }
+                reach[*a][side] = room;
+            }
+        }
+
+        let mut grown: Vec<(usize, Quad)> = Vec::new();
+        let (wm, hm) = (img.w as f32 - 1.0, img.h as f32 - 1.0);
+        for (a, fr) in &frames {
+            let (up, down) = (reach[*a][0], reach[*a][1]);
+            if up <= 0.0 && down <= 0.0 {
+                continue;
+            }
+            let mut b = page.boxes[*a];
+            if up > 0.0 {
+                let d = up + mc.margin * fr.h;
+                for p in b[..2].iter_mut() {
+                    p[0] -= fr.v[0] * d;
+                    p[1] -= fr.v[1] * d;
+                }
+            }
+            if down > 0.0 {
+                let d = down + mc.margin * fr.h;
+                for p in b[2..].iter_mut() {
+                    p[0] += fr.v[0] * d;
+                    p[1] += fr.v[1] * d;
+                }
+            }
+            for p in b.iter_mut() {
+                p[0] = p[0].clamp(0.0, wm);
+                p[1] = p[1].clamp(0.0, hm);
+            }
+            grown.push((*a, b));
+        }
+        let new_boxes: Vec<Quad> = grown.iter().map(|(_, b)| *b).collect();
+        let reads = if new_boxes.is_empty() {
+            Vec::new()
+        } else {
+            self.read_boxes(img, &new_boxes)?
+        };
+        let mut done = HashSet::new();
+        for ((a, b), r) in grown.iter().zip(reads.iter()) {
+            let new = text::clean(&r.0);
+            if text::drop_reason(&new, r.1, 0.0, &self.cfg.rec).is_some() {
+                continue;
+            }
+            let old = text::clean(&page.rec[*a].0);
+            if mc.keep_base {
+                let changed = if floating {
+                    text::digits(&new) != text::digits(&old)
+                } else {
+                    text::base(&new) != text::base(&old)
+                };
+                if changed {
+                    continue;
+                }
+            }
+            page.boxes[*a] = *b;
+            page.rec[*a] = (r.0.clone(), r.1);
+            done.insert(*a);
+        }
+        Ok(owner
+            .iter()
+            .enumerate()
+            .filter_map(|(j, a)| a.filter(|a| done.contains(a)).map(|_| j))
+            .collect())
     }
 
     /// Recognise every box. A box taller than wide is either a vertical run of
