@@ -103,6 +103,17 @@ def fonts(where: Path, names: list[str]) -> list[Path]:
 
 EDGE = "()[]{}«»,;:ๆฯ.\"'"
 
+# Thai block plus printable ASCII. Thai Wikipedia articles carry Chinese,
+# Japanese, Lao, Arabic and Cyrillic fragments; keeping them turns the output
+# layer into 600+ classes that a document recognizer never needs.
+ALLOWED = {chr(c) for c in range(0x0E01, 0x0E5C)} | {chr(c) for c in range(0x20, 0x7F)}
+
+
+def usable(text: str, lo: int, hi: int) -> bool:
+    return (lo <= len(text) <= hi and thai_ratio(text) >= 0.7
+            and text[0] not in EDGE and text[-1] not in EDGE
+            and all(c in ALLOWED for c in text))
+
 
 def clean(text: str) -> str:
     text = unicodedata.normalize("NFC", text)
@@ -135,12 +146,12 @@ def chunks(article: str, rng: random.Random, lo: int, hi: int):
             line.append(word)
             text = " ".join(line)
             if len(text) >= target:
-                if thai_ratio(text) >= 0.7 and text[0] not in EDGE and text[-1] not in EDGE:
+                if usable(text, lo, hi):
                     yield text
                 line = []
                 target = rng.randint(lo, hi)
         tail = " ".join(line)
-        if lo <= len(tail) <= hi and thai_ratio(tail) >= 0.7 and tail[-1] not in EDGE:
+        if usable(tail, lo, hi):
             yield tail
 
 
