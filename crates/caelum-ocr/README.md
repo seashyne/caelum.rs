@@ -48,8 +48,8 @@ that has that runtime's dependencies (openvino/onnxruntime, opencv, pyclipper).
 | same page, skewed -4° | 35 / 35 | **0.0097** |
 | same page, skewed 1° (below `deskew_above`) | 35 / 35 | **0.0034** |
 | same page, boxed copy (right half) | 33 / 32 | 0.0196 |
-| two-column page (two copies side by side) | 70 / 70 | **0.0080** |
-| figure: page and its boxed copy | 66 / 66 | 0.0295 |
+| two-column page (two copies side by side) | 70 / 70 | **0.0075** |
+| figure: page and its boxed copy | 66 / 66 | 0.0293 |
 | exam sheet, dense Thai | 81 / 81 | 0.0385 |
 | handwritten note (out of model scope) | 11 / 12 | 0.2645 |
 
