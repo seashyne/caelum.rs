@@ -108,11 +108,15 @@ plan is built once and accepts any batch width.
   recognizer spaced, with each token's box interpolated along the line quad and
   mapped back to the original image; a line without character positions is one
   word.
+- `_fragments`: a box of at most 3 characters, under 35 % of the page's line
+  height, touching a full-height line above or below is a piece of that line
+  (a stacked mark or a tail detected on its own) and is skipped everywhere,
+  so it never reaches the text or the dropped list.
 - `dropped` reasons: every line the filter throws away is reported with its
   text, confidence, row, box and reason (`empty`, `low_confidence`,
   `too_short`, `invalid_thai`), so a caller can tell a page the model reads
-  badly from one with a stamp or a signature. Fragments are not identified, so
-  a fragment box appears here where Python leaves it out.
+  badly from one with a stamp or a signature. Fragments are skipped before the
+  filter, so they appear in neither list.
 - Reading order: the XY-cut column pass (`_blocks`, `_banded_columns`,
   `_next_to`), the prose test, the list guard (`_list_pair`, `_start_rep`), the
   numbered-across test, and rows by vertical overlap in the deskewed frame. The
@@ -136,7 +140,7 @@ A 40-line synthetic smoke run reaches CER 0.011 through the full pipeline
 These are the Python runtime's remaining quality stages; without them the port
 can differ on pages that need them:
 
-- `_fragments`, dewarp, `paragraphs`, `thai_no_space`.
+- dewarp, `paragraphs`, `thai_no_space`.
 
 ## CI
 

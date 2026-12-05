@@ -158,6 +158,48 @@ fn vertical(b: &Quad, ratio: f32) -> i32 {
     }
 }
 
+/// `_fragments`: boxes that are pieces of a neighbouring line (a stacked mark
+/// or a tail detected on its own): at most 3 characters, under 35 % of the
+/// page's line height, and touching a full-height line above or below. Read
+/// alone they come out as junk ("9/", "9]").
+fn fragments(boxes: &[Quad], rec: &[(String, f32, Vec<CharInfo>)]) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    if boxes.len() < 3 {
+        return out;
+    }
+    let hs: Vec<f32> = boxes.iter().map(|b| dist(b[0], b[3])).collect();
+    let hmed = layout::line_height(boxes);
+    let bb: Vec<(f32, f32, f32, f32)> = boxes
+        .iter()
+        .map(|b| {
+            let (mut x0, mut x1) = (f32::MAX, f32::MIN);
+            let (mut y0, mut y1) = (f32::MAX, f32::MIN);
+            for p in b {
+                x0 = x0.min(p[0]);
+                x1 = x1.max(p[0]);
+                y0 = y0.min(p[1]);
+                y1 = y1.max(p[1]);
+            }
+            (x0, x1, y0, y1)
+        })
+        .collect();
+    for (i, &(x0, x1, y0, y1)) in bb.iter().enumerate() {
+        if hs[i] >= 0.35 * hmed || rec[i].0.chars().filter(|c| *c != ' ').count() > 3 {
+            continue;
+        }
+        for (j, &(cx0, cx1, cy0, cy1)) in bb.iter().enumerate() {
+            if j == i || hs[j] < 0.6 * hmed {
+                continue;
+            }
+            if cx0 <= x1 && x0 <= cx1 && (y0 - cy1).abs().min((cy0 - y1).abs()) <= 0.5 * hmed {
+                out.insert(i);
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// `_mixed`: Latin letters inside words that also hold Thai letters.
 fn mixed(text: &str) -> usize {
     text.split_whitespace()
@@ -340,12 +382,12 @@ impl Engine {
             page = self.page(&work, boxes)?;
             rotation = 180;
         }
-        let mut absorbed = HashSet::new();
+        let mut frag = fragments(&page.boxes, &page.rec);
         if self.cfg.marks.enabled {
-            absorbed = self.attach_marks(&work, &mut page)?;
+            frag.extend(self.attach_marks(&work, &mut page, &frag)?);
         }
         let nine = if self.judge9.is_some() {
-            self.nine_pass(&work, &page, &absorbed)?
+            self.nine_pass(&work, &page, &frag)?
         } else {
             HashMap::new()
         };
@@ -364,7 +406,7 @@ impl Engine {
                 if self.cfg.decimal_comma {
                     t = text::decimal_comma(&t);
                 }
-                if absorbed.contains(&i) {
+                if frag.contains(&i) {
                     continue;
                 }
                 let mapped: Vec<[f32; 2]> = page.boxes[i]
@@ -500,13 +542,19 @@ impl Engine {
 
     /// `_attach_marks`: floating tone marks and upper vowels that the detector
     /// boxed apart from their line are put back into it and the line is read
-    /// again. Only boxes the line filter would drop are candidates; a candidate
+    /// again. Only boxes the line filter would drop (or fragments of a
+    /// neighbouring line) are candidates; a candidate
     /// just above or below a kept line it overlaps is absorbed into the nearest
     /// such line. When enough of a page's lines had marks attached, the
     /// typeface floats its marks, so every other line grows by the median reach
     /// too. A re-read is kept only if it changes no digit, and — unless the
     /// page floats its marks — no letter either.
-    fn attach_marks(&self, img: &Img, page: &mut PageInner) -> Result<HashSet<usize>> {
+    fn attach_marks(
+        &self,
+        img: &Img,
+        page: &mut PageInner,
+        frag: &HashSet<usize>,
+    ) -> Result<HashSet<usize>> {
         let mc = &self.cfg.marks;
         let n = page.boxes.len();
         if n == 0 {
@@ -515,6 +563,9 @@ impl Engine {
         let hmed_all = layout::line_height(&page.boxes);
         let junk: Vec<bool> = (0..n)
             .map(|i| {
+                if frag.contains(&i) {
+                    return true;
+                }
                 let t = text::clean(&page.rec[i].0);
                 let hratio = geom::quad_h(&page.boxes[i]) / hmed_all;
                 text::drop_reason(&t, page.rec[i].1, hratio, &self.cfg.rec).is_some()
@@ -955,4 +1006,70 @@ pub fn load_image(path: &Path) -> Result<Img> {
         out.data[i * 3 + 2] = p[0];
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(x0: f32, y0: f32, x1: f32, y1: f32) -> Quad {
+        [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+    }
+
+    fn rec(texts: &[&str]) -> Vec<(String, f32, Vec<CharInfo>)> {
+        texts
+            .iter()
+            .map(|t| (t.to_string(), 0.9, Vec::new()))
+            .collect()
+    }
+
+    #[test]
+    fn too_few_boxes_are_never_fragments() {
+        let boxes = [
+            line(0.0, 0.0, 400.0, 100.0),
+            line(100.0, 98.0, 120.0, 118.0),
+        ];
+        assert!(fragments(&boxes, &rec(&["ข้อความ", "ๅ"])).is_empty());
+    }
+
+    #[test]
+    fn short_box_touching_a_line_is_a_fragment() {
+        let boxes = [
+            line(0.0, 0.0, 400.0, 100.0),
+            line(0.0, 120.0, 400.0, 220.0),
+            line(100.0, 98.0, 120.0, 118.0),
+        ];
+        let out = fragments(&boxes, &rec(&["ข้อความ", "อีกบรรทัด", "ๅ"]));
+        assert_eq!(out, HashSet::from([2]));
+    }
+
+    #[test]
+    fn four_characters_are_not_a_fragment() {
+        let boxes = [
+            line(0.0, 0.0, 400.0, 100.0),
+            line(0.0, 120.0, 400.0, 220.0),
+            line(100.0, 98.0, 160.0, 118.0),
+        ];
+        assert!(fragments(&boxes, &rec(&["ข้อความ", "อีกบรรทัด", "กขคง"])).is_empty());
+    }
+
+    #[test]
+    fn a_tall_box_is_not_a_fragment() {
+        let boxes = [
+            line(0.0, 0.0, 400.0, 100.0),
+            line(0.0, 120.0, 400.0, 220.0),
+            line(100.0, 60.0, 120.0, 100.0),
+        ];
+        assert!(fragments(&boxes, &rec(&["ข้อความ", "อีกบรรทัด", "ๅ"])).is_empty());
+    }
+
+    #[test]
+    fn a_short_box_away_from_every_line_is_not_a_fragment() {
+        let boxes = [
+            line(0.0, 0.0, 400.0, 100.0),
+            line(0.0, 120.0, 400.0, 220.0),
+            line(100.0, 300.0, 120.0, 320.0),
+        ];
+        assert!(fragments(&boxes, &rec(&["ข้อความ", "อีกบรรทัด", "ๅ"])).is_empty());
+    }
 }
