@@ -19,6 +19,7 @@ them in a zip with `train.tsv`, `val.tsv` and the crops, and pass its URL.
 
 import argparse
 import json
+import os
 import random
 import shutil
 import subprocess
@@ -40,8 +41,30 @@ WORDS = (
 
 
 def run(cmd: list[str], cwd: Path | None = None) -> None:
+    """Run a command and echo its output.
+
+    The Colab kernel does not capture what a child process writes to fd 1, so
+    the child's stdout is piped back and re-printed here; PYTHONUNBUFFERED
+    keeps a long epoch from sitting in an 8 KiB pipe buffer.
+    """
     print("+", " ".join(str(c) for c in cmd), flush=True)
-    subprocess.run(cmd, cwd=cwd, check=True)
+    env = dict(os.environ, PYTHONUNBUFFERED="1")
+    proc = subprocess.Popen(
+        [str(c) for c in cmd],
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+    code = proc.wait()
+    if code:
+        raise SystemExit(f"failed ({code}): {' '.join(str(c) for c in cmd)}")
 
 
 def need(module: str, package: str | None = None) -> None:
