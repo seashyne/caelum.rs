@@ -72,6 +72,7 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--aug", action="store_true", help="brightness/contrast jitter")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--resume", type=Path, help="continue from a run's last.pt")
     args = ap.parse_args()
 
     random.seed(args.seed)
@@ -112,8 +113,34 @@ def main() -> int:
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
     print(f"{len(train_ds)} train / {len(val_ds)} val, {charset.classes} classes, {device}")
 
-    best = math.inf
-    for epoch in range(1, args.epochs + 1):
+    start_epoch, best, best_epoch = 1, math.inf, None
+    if args.resume:
+        ck = torch.load(args.resume, map_location=device, weights_only=False)
+        model.load_state_dict(ck["model"])
+        if "opt" in ck:
+            opt.load_state_dict(ck["opt"])
+        start_epoch = int(ck.get("epoch", 0)) + 1
+        if "sched" in ck and ck.get("epochs") == args.epochs:
+            sched.load_state_dict(ck["sched"])
+        else:
+            sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+                opt, T_max=args.epochs, last_epoch=start_epoch - 1
+            )
+        best = float(ck.get("best", math.inf))
+        best_epoch = ck.get("best_epoch")
+        print(f"resumed {args.resume} at epoch {start_epoch}, best {best:.4f}")
+
+    metrics = {
+        "best_val_cer": best if best < math.inf else None,
+        "best_epoch": best_epoch,
+        "last_val_cer": None,
+        "epochs": args.epochs,
+        "train_lines": len(train_ds),
+        "val_lines": len(val_ds),
+        "classes": charset.classes,
+    }
+
+    for epoch in range(start_epoch, args.epochs + 1):
         model.train()
         total, n = 0.0, 0
         for x, targets, lengths, widths, _ in train_loader:
@@ -131,17 +158,40 @@ def main() -> int:
         sched.step()
         val_cer = evaluate(model, val_loader, charset, device)
         print(f"epoch {epoch:3d}  loss {total / max(n, 1):.4f}  val CER {val_cer:.4f}")
-        torch.save(
-            {"model": model.state_dict(), "charset": charset.chars, "hidden": args.hidden},
-            args.out / "last.pt",
-        )
+        metrics["last_val_cer"] = round(val_cer, 6)
         if val_cer < best:
             best = val_cer
+            best_epoch = epoch
+            metrics["best_val_cer"] = round(val_cer, 6)
+            metrics["best_epoch"] = epoch
             torch.save(
-                {"model": model.state_dict(), "charset": charset.chars, "hidden": args.hidden},
+                {
+                    "model": model.state_dict(),
+                    "charset": charset.chars,
+                    "hidden": args.hidden,
+                    "epoch": epoch,
+                    "val_cer": val_cer,
+                },
                 args.out / "best.pt",
             )
             print(f"  best -> {args.out / 'best.pt'} ({best:.4f})")
+        torch.save(
+            {
+                "model": model.state_dict(),
+                "charset": charset.chars,
+                "hidden": args.hidden,
+                "epoch": epoch,
+                "opt": opt.state_dict(),
+                "sched": sched.state_dict(),
+                "epochs": args.epochs,
+                "best": best,
+                "best_epoch": best_epoch,
+            },
+            args.out / "last.pt",
+        )
+        (args.out / "metrics.json").write_text(json.dumps(metrics, indent=2))
+    (args.out / "metrics.json").write_text(json.dumps(metrics, indent=2))
+    print(f"best val CER {best:.4f} at epoch {metrics['best_epoch']}")
     return 0
 
 

@@ -22,8 +22,9 @@ existing recognizer instead.
 
 ## Train (Colab / Kaggle)
 
-`somtum_colab.ipynb` is the whole loop — clone, data, train, export, download —
-ready to open in Colab. To run it by hand instead:
+`somtum_colab.ipynb` is the whole loop — clone, data, train on Drive with
+resume, export and verify the ONNX, download the run — ready to open in Colab.
+To run it by hand instead:
 
 ```bash
 pip install -r requirements.txt
@@ -42,7 +43,20 @@ untouched crops sees strokes it never learned:
 | 40 synthetic lines, 120 epochs | `--aug` | 0.0217 | **0.0110** |
 
 The run writes `best.pt`, `last.pt`, `dict.txt` (the charset, one character per
-line) and `args.json`.
+line), `args.json` and `metrics.json` (best/last validation CER, best epoch,
+line counts, classes) every epoch.
+
+`last.pt` also holds the optimizer, scheduler and epoch, so a Colab disconnect
+does not lose the run:
+
+```bash
+python train.py --train data/train.tsv --val data/val.tsv --out runs/thai \
+  --epochs 80 --aug --resume runs/thai/last.pt --dict runs/thai/dict.txt
+```
+
+`--epochs` is the total, not the number of new epochs. Resume only with the
+same data and charset: `dict.txt` comes from the transcripts, and a transcript
+with a character the charset does not know is silently dropped.
 
 ## Export and use
 
