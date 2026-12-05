@@ -94,6 +94,15 @@ goes with it. The session name is whatever you passed to `--session`; the script
 prints the `colab download` lines when it finishes. The VM clones the
 repository, so push changes before running.
 
+L4 and G4 answer `HTTP 503` at allocation whenever the pool is empty; T4 almost
+never does. `colab_retry.sh` wraps `colab run` and retries only that failure,
+so a run that dies mid-training is never restarted behind your back:
+
+```bash
+./colab_retry.sh --attempts 8 --delay 60 --gpu L4 --keep --timeout 0 --session somtum \
+    colab_run.py --corpus 60000 --max-len 48 --epochs 6 --batch 64
+```
+
 Without `--val`, 5 % of the training set is held out. `--aug` damages every
 crop before preprocessing: small rotation, downscale/upscale, Gaussian blur,
 uneven shading, sensor noise and jpeg ringing. It matters more than the epoch
