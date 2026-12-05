@@ -86,6 +86,23 @@ denominator.
 | exam sheet, dense Thai | 80 | 1 / 1 | 0.027077 |
 | handwritten note (out of model scope) | 10 | 1 / 2 | 0.146288 |
 
+### Combined figures (stress test)
+
+The model card's three-panel figures (input page, layout with boxes, rendered
+markdown) repeat the same text two or three times and add captions, so they
+test duplicated content rather than document accuracy. Both runtimes read the
+panels in the same order; the paired CER is over the lines that correspond.
+
+| figure | lines (py / rs) | pairs | py-only / rs-only | plain CER | paired CER |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| parsing_book_08b | 100 / 101 | 98 | 2 / 3 | 0.052258 | 0.027920 |
+| parsing_exam_08b | 99 / 99 | 98 | 1 / 1 | 0.032520 | 0.033622 |
+| handwritten_08b | 21 / 22 | 21 | 0 / 1 | 0.108747 | 0.071174 |
+
+The exam figure is the one case where pairing raises the rate (0.033622
+against 0.032520): the concatenated text lets a line boundary absorb a few
+edits, while pairing keeps every edit inside its line.
+
 ## Speed (CPU, single thread, this machine)
 
 | page | Python (OpenVINO bf16) | caelum-ocr (tract f32) |
