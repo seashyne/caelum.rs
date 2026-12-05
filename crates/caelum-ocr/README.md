@@ -171,6 +171,9 @@ plan is built once and accepts any batch width.
 `train/` builds a replacement for `rec.onnx` from image + transcript pairs, so
 the detector stays and the recognizer learns your domain. `train/somtum_colab.ipynb`
 is the whole loop in Colab; `train/README.md` has the manual steps.
+`somtum/MODEL_CARD.md` is the model card for a release, and
+`somtum/package.sh` assembles the recognizer, charset, card, licence and
+checksums into a versioned tarball.
 
 The exported model keeps the runtime contract: input `(N, 3, 48, W)`, output
 `(N, T, C)` probabilities, class 0 blank, space last, charset in `rec_dict.txt`.

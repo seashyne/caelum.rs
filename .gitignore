@@ -9,3 +9,4 @@ Thumbs.db
 __pycache__/
 *.ipynb_checkpoints/
 crates/caelum-ocr/train/runs/
+crates/caelum-ocr/somtum/dist/

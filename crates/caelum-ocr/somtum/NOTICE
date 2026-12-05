@@ -1,0 +1,12 @@
+somtum — Thai/English line recognizer for caelum-ocr
+Copyright 2026 SEASHYNE (https://github.com/seashyne)
+Licensed under the Apache License, Version 2.0.
+
+The character list in rec_dict.txt is derived from th_PP-OCRv5_mobile_rec,
+Copyright (c) PaddlePaddle Authors, licensed under the Apache License,
+Version 2.0 (https://huggingface.co/PaddlePaddle).
+
+This package does not include det.onnx or any other file from
+OpenThai2.2-OCR-Text. When somtum is used inside that model folder, the
+folder's own NOTICE and Apache-2.0 licence apply to its detector and runtime
+files (iApp Technology, with PP-OCRv6 components from PaddlePaddle).
