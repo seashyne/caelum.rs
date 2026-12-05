@@ -20,6 +20,7 @@ import json
 import os
 import random
 import re
+import time
 import unicodedata
 import urllib.parse
 import urllib.request
@@ -27,6 +28,8 @@ from functools import lru_cache
 from pathlib import Path
 
 API = "https://th.wikipedia.org/w/api.php"
+SHARDS = ("https://huggingface.co/api/datasets/pythainlp/thai-wiki-dataset-v3"
+          "/parquet/default/train/{}.parquet")
 UA = "somtum-ocr/0.1 (training data; +https://github.com/seashyne/caelum.rs)"
 FONT_BASE = "https://github.com/google/fonts/raw/main/"
 
@@ -85,9 +88,16 @@ def fonts(where: Path, names: list[str]) -> list[Path]:
     return out
 
 
+EDGE = "()[]{}«»,;:ๆฯ.\"'"
+
+
 def clean(text: str) -> str:
     text = unicodedata.normalize("NFC", text)
+    text = re.sub(r"\([^()]*\)|\[[^\[\]]*\]", " ", text)  # asides split badly
     text = text.replace("\u200b", "").replace("\ufeff", "")
+    # " ๆ" is a token of its own on Wikipedia; keep it glued to its word so a
+    # line break cannot leave ๆ alone at the start of a line.
+    text = text.replace(" ๆ", "ๆ").replace(" ฯ", "ฯ")
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -112,12 +122,12 @@ def chunks(article: str, rng: random.Random, lo: int, hi: int):
             line.append(word)
             text = " ".join(line)
             if len(text) >= target:
-                if thai_ratio(text) >= 0.7:
+                if thai_ratio(text) >= 0.7 and text[0] not in EDGE and text[-1] not in EDGE:
                     yield text
                 line = []
                 target = rng.randint(lo, hi)
         tail = " ".join(line)
-        if lo <= len(tail) <= hi and thai_ratio(tail) >= 0.7:
+        if lo <= len(tail) <= hi and thai_ratio(tail) >= 0.7 and tail[-1] not in EDGE:
             yield tail
 
 
@@ -132,10 +142,16 @@ def fetch_batch() -> list[str]:
 
 def from_wiki(count: int, rng: random.Random, lo: int, hi: int,
               workers: int) -> list[str]:
-    """Random articles in parallel; each request is ~20 articles, ~20 lines."""
+    """Random articles in parallel; each request is ~20 articles, ~20 lines.
+
+    Wikimedia answers 429 once the IP asks too often, and a Colab VM shares
+    its IP with everyone else on it, so back off hard and give up rather than
+    spinning: `--parquet` needs one request for the same text.
+    """
     lines: list[str] = []
     seen: set[str] = set()
     batches = 0
+    fails = 0
     with futures.ThreadPoolExecutor(max_workers=workers) as pool:
         pending = {pool.submit(fetch_batch) for _ in range(workers)}
         while pending and len(lines) < count:
@@ -144,20 +160,59 @@ def from_wiki(count: int, rng: random.Random, lo: int, hi: int,
                 batches += 1
                 try:
                     articles = fut.result()
+                    fails = 0
                 except Exception as e:
-                    print(f"  batch failed: {e}", flush=True)
+                    fails += 1
+                    if fails == 1 or fails % 5 == 0:
+                        print(f"  {fails} requests failed in a row: {e}", flush=True)
+                    if fails >= 12:
+                        raise SystemExit(
+                            "Wikipedia is refusing this IP (429); drop --api to read "
+                            "the parquet shard, or pass --text"
+                        )
+                    time.sleep(min(60, 2 ** min(fails, 5)))
                     articles = []
                 for article in articles:
                     for text in chunks(article, random.Random(rng.randrange(1 << 30)), lo, hi):
                         if text not in seen:
                             seen.add(text)
                             lines.append(text)
-                if len(lines) < count:
+                if len(lines) < count and fails == 0:
                     pending.add(pool.submit(fetch_batch))
             if batches % 20 == 0:
                 print(f"  {batches} batches, {len(lines)} lines", flush=True)
     if len(lines) < count:
         print(f"  warning: Wikipedia yielded {len(lines)} of {count} lines", flush=True)
+    return lines[:count]
+
+
+def from_parquet(count: int, rng: random.Random, lo: int, hi: int,
+                 cache: Path) -> list[str]:
+    """Read the Thai Wikipedia parquet shards: one download, no rate limit."""
+    import pyarrow.parquet as pq
+
+    lines: list[str] = []
+    seen: set[str] = set()
+    for shard in range(3):
+        path = cache / f"thai-wiki-{shard}.parquet"
+        if not path.exists():
+            print(f"  downloading shard {shard}", flush=True)
+            fetch(SHARDS.format(shard), path)
+        table = pq.ParquetFile(path)
+        for batch in table.iter_batches(batch_size=500, columns=["text"]):
+            column = batch.column(batch.schema.get_field_index("text"))
+            for article in column.to_pylist():
+                for text in chunks(article, random.Random(rng.randrange(1 << 30)), lo, hi):
+                    if text not in seen:
+                        seen.add(text)
+                        lines.append(text)
+                if len(lines) >= count:
+                    break
+            print(f"  shard {shard}: {len(lines)} lines", flush=True)
+            if len(lines) >= count:
+                break
+        if len(lines) >= count:
+            break
     return lines[:count]
 
 
@@ -204,6 +259,10 @@ def main() -> int:
     ap.add_argument("--count", type=int, default=100000, help="lines to generate")
     ap.add_argument("--out", type=Path, default=Path("data/wiki"), help="output folder")
     ap.add_argument("--text", type=Path, help="read text from this file instead of Wikipedia")
+    ap.add_argument("--api", action="store_true",
+                    help="fetch articles from the Wikipedia API instead of the parquet shard")
+    ap.add_argument("--dump-text", type=Path,
+                    help="write the collected lines here and stop before rendering")
     ap.add_argument("--min-len", type=int, default=12, help="shortest line, characters")
     ap.add_argument("--max-len", type=int, default=64, help="longest line, characters")
     ap.add_argument("--val", type=float, default=0.02, help="validation share")
@@ -211,9 +270,10 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--workers", type=int, default=os.cpu_count() or 1,
                     help="renderer processes")
-    ap.add_argument("--wiki-workers", type=int, default=6,
-                    help="parallel Wikipedia requests")
+    ap.add_argument("--wiki-workers", type=int, default=2,
+                    help="parallel Wikipedia API requests (--api only)")
     ap.add_argument("--font-dir", type=Path, default=Path("~/.cache/somtum-fonts"))
+    ap.add_argument("--corpus-dir", type=Path, default=Path("~/.cache/somtum-corpus"))
     args = ap.parse_args()
 
     from PIL import features
@@ -226,20 +286,30 @@ def main() -> int:
     lines_dir = args.out / "lines"
     lines_dir.mkdir(exist_ok=True)
 
+    print(f"collecting {args.count} lines", flush=True)
+    if args.text:
+        lines = from_file(args.text, args.count, rng, args.min_len, args.max_len)
+        source = f"local text: {args.text}"
+    elif args.api:
+        lines = from_wiki(args.count, rng, args.min_len, args.max_len, args.wiki_workers)
+        source = "Thai Wikipedia API, https://th.wikipedia.org (CC BY-SA 4.0)"
+    else:
+        corpus = args.corpus_dir.expanduser()
+        corpus.mkdir(parents=True, exist_ok=True)
+        lines = from_parquet(args.count, rng, args.min_len, args.max_len, corpus)
+        source = "Thai Wikipedia, pythainlp/thai-wiki-dataset-v3 (CC BY-SA 3.0)"
+    print(f"{len(lines)} unique lines", flush=True)
+
+    if args.dump_text:
+        args.dump_text.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        print(f"wrote {args.dump_text} ({len(lines)} lines)", flush=True)
+        return 0
+
     font_dir = args.font_dir.expanduser()
     font_dir.mkdir(parents=True, exist_ok=True)
     text_fonts = fonts(font_dir, TEXT_FONTS)
     display_fonts = fonts(font_dir, DISPLAY_FONTS)
     print(f"{len(text_fonts)} text fonts, {len(display_fonts)} display fonts", flush=True)
-
-    print(f"collecting {args.count} lines", flush=True)
-    if args.text:
-        lines = from_file(args.text, args.count, rng, args.min_len, args.max_len)
-        source = f"local text: {args.text}"
-    else:
-        lines = from_wiki(args.count, rng, args.min_len, args.max_len, args.wiki_workers)
-        source = "Thai Wikipedia, https://th.wikipedia.org (CC BY-SA 4.0)"
-    print(f"{len(lines)} unique lines", flush=True)
 
     jobs = []
     for i, text in enumerate(lines):

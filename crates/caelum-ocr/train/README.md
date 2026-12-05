@@ -32,6 +32,13 @@ python make_data.py --count 60000 --out data/wiki --workers 8
 # -> data/wiki/train.tsv, val.tsv, lines/*.png, SOURCES.txt
 ```
 
+Text comes from the `pythainlp/thai-wiki-dataset-v3` parquet shards: one
+download (~140 MB, cached in `~/.cache/somtum-corpus`) and no rate limit.
+`--api` reads the live API instead, which is fine for a few thousand lines but
+Wikimedia starts answering 429 to a Colab VM's shared IP. `--dump-text
+corpus.txt` writes the sentences and stops before rendering, so the same text
+can be reused or uploaded to a VM with `colab upload`.
+
 | what | where it comes from | licence |
 | --- | --- | --- |
 | text | Thai Wikipedia, `th.wikipedia.org` API | CC BY-SA 4.0 |

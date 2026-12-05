@@ -173,6 +173,7 @@ def main() -> int:
         ("torch", "torch"), ("torchvision", "torchvision"),
         ("cv2", "opencv-python-headless"), ("PIL", "pillow"),
         ("numpy", "numpy"), ("onnx", "onnx"), ("onnxruntime", "onnxruntime"),
+        ("pyarrow", "pyarrow"),
     ]:
         need(module, package)
 
