@@ -63,6 +63,29 @@ enough to change a close call on a dense page. The right-half row's 0.019559 is
 39 edits over the 1,994-character reference, and the port returns 32 lines to
 Python's 33.
 
+### CER with lines paired
+
+The same runs, pairing each Python line with the port's line that needs the
+fewest character edits and leaving a line without a counterpart out, so a page
+read one line short is not charged for the missing line itself. `py-only` /
+`rs-only` count the lines left out; their characters are not in the paired
+denominator.
+
+| page | pairs | py-only / rs-only | paired CER |
+| :--- | :---: | :---: | :---: |
+| printed book page, single column | 35 | 0 / 0 | **0.006283** |
+| same page, turned 90° clockwise | 35 | 0 / 0 | **0.006283** |
+| same page, turned 90° counter-clockwise | 35 | 0 / 0 | **0.006283** |
+| same page, upside down | 35 | 0 / 0 | **0.006283** |
+| same page, skewed 3° | 35 | 0 / 0 | **0.007759** |
+| same page, skewed -4° | 35 | 0 / 0 | **0.009699** |
+| same page, skewed 1° (below `deskew_above`) | 35 | 0 / 0 | **0.003383** |
+| same page, boxed copy (right half) | 32 | 1 / 0 | 0.017588 |
+| two-column page (two copies side by side) | 70 | 0 / 0 | **0.007508** |
+| figure: page and its boxed copy | 65 | 1 / 1 | 0.022636 |
+| exam sheet, dense Thai | 80 | 1 / 1 | 0.027077 |
+| handwritten note (out of model scope) | 10 | 1 / 2 | 0.146288 |
+
 ## Speed (CPU, single thread, this machine)
 
 | page | Python (OpenVINO bf16) | caelum-ocr (tract f32) |
