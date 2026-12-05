@@ -31,6 +31,29 @@ pip install -r requirements.txt
 python train.py --train data/train.tsv --val data/val.tsv --out runs/thai --epochs 40 --aug
 ```
 
+### From the terminal with `colab run`
+
+`colab_run.py` is the same loop as one script, for the Colab CLI
+(`uv tool install google-colab-cli`). It clones the repo on the VM, so it
+works from any directory:
+
+```bash
+# smoke run: 400 synthetic lines, 5 epochs
+colab run --gpu T4 --keep --timeout 0 --session somtum colab_run.py --synthetic 400 --epochs 5
+
+# real run: a zip with train.tsv, val.tsv and the crops
+colab run --gpu T4 --keep --timeout 0 --session somtum colab_run.py --data-url https://.../lines.zip
+
+colab download -s somtum /content/runs/somtum/rec.onnx ./rec.onnx
+colab stop -s somtum
+```
+
+`--timeout 0` disables the 30 s silence limit, which an epoch on a slow VM can
+exceed. Without `--keep` the VM is released when the script ends and the run
+goes with it. The session name is whatever you passed to `--session`; the script
+prints the `colab download` lines when it finishes. The VM clones the
+repository, so push changes before running.
+
 Without `--val`, 5 % of the training set is held out. `--aug` damages every
 crop before preprocessing: small rotation, downscale/upscale, Gaussian blur,
 uneven shading, sensor noise and jpeg ringing. It matters more than the epoch
