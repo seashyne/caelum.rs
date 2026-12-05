@@ -103,6 +103,7 @@ def split_val(train: Path, val: Path) -> None:
 def prepare(args, data: Path, train_dir: Path) -> tuple[Path, Path]:
     if args.corpus:
         run([sys.executable, "make_data.py", "--count", str(args.corpus),
+             "--max-len", str(args.max_len),
              "--out", str(data), "--workers", str(os.cpu_count() or 1)],
             cwd=train_dir)
         return data / "train.tsv", data / "val.tsv"
@@ -158,6 +159,8 @@ def main() -> int:
                          "--corpus nor --data-url is given")
     ap.add_argument("--corpus", type=int, default=0,
                     help="build N real Thai lines from Wikipedia (make_data.py)")
+    ap.add_argument("--max-len", type=int, default=64,
+                    help="longest rendered line for --corpus, characters")
     ap.add_argument("--data-url", default="",
                     help="zip with train.tsv, val.tsv and the line crops")
     ap.add_argument("--out", type=Path, default=Path("/content/runs/somtum"),
