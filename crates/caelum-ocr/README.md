@@ -40,18 +40,18 @@ that has that runtime's dependencies (openvino/onnxruntime, opencv, pyclipper).
 
 | page | lines (py / rs) | CER (rs vs py) |
 | :--- | :---: | :---: |
-| printed book page, single column | 35 / 35 | **0.0063** |
-| same page, turned 90° clockwise | 35 / 35 | **0.0063** |
-| same page, turned 90° counter-clockwise | 35 / 35 | **0.0063** |
-| same page, upside down | 35 / 35 | **0.0063** |
-| same page, skewed 3° | 35 / 35 | **0.0078** |
-| same page, skewed -4° | 35 / 35 | **0.0097** |
-| same page, skewed 1° (below `deskew_above`) | 35 / 35 | **0.0034** |
-| same page, boxed copy (right half) | 33 / 32 | 0.0196 |
-| two-column page (two copies side by side) | 70 / 70 | **0.0075** |
-| figure: page and its boxed copy | 66 / 66 | 0.0293 |
-| exam sheet, dense Thai | 81 / 81 | 0.0385 |
-| handwritten note (out of model scope) | 11 / 12 | 0.2645 |
+| printed book page, single column | 35 / 35 | **0.006280** |
+| same page, turned 90° clockwise | 35 / 35 | **0.006280** |
+| same page, turned 90° counter-clockwise | 35 / 35 | **0.006280** |
+| same page, upside down | 35 / 35 | **0.006280** |
+| same page, skewed 3° | 35 / 35 | **0.007756** |
+| same page, skewed -4° | 35 / 35 | **0.009695** |
+| same page, skewed 1° (below `deskew_above`) | 35 / 35 | **0.003382** |
+| same page, boxed copy (right half) | 33 / 32 | 0.019559 |
+| two-column page (two copies side by side) | 70 / 70 | **0.007504** |
+| figure: page and its boxed copy | 66 / 66 | 0.029272 |
+| exam sheet, dense Thai | 81 / 81 | 0.038520 |
+| handwritten note (out of model scope) | 11 / 12 | 0.264529 |
 
 On the two-column page both runtimes read the left column to its end (35 lines)
 before the right one, so the XY-cut agrees, not just the text.
@@ -59,7 +59,9 @@ before the right one, so the XY-cut agrees, not just the text.
 The differences are two-sided: the port reads `80%TBSA` where Python reads
 `809%TBSA`, and `http://` where Python reads `http:/`. Boxes are a pixel or two
 apart because connected components stand in for OpenCV's contours, and that is
-enough to change a close call on a dense page.
+enough to change a close call on a dense page. The right-half row's 0.019559 is
+39 edits over the 1,994-character reference, and the port returns 32 lines to
+Python's 33.
 
 ## Speed (CPU, single thread, this machine)
 
