@@ -20,6 +20,36 @@ lines, or cut them with the detector's boxes. 20k+ lines is a reasonable start
 for training from scratch; a few thousand lines is better used to fine-tune an
 existing recognizer instead.
 
+### Building data for free
+
+`make_data.py` builds a training set with no dataset to download: it pulls
+random articles from Thai Wikipedia through the public API, cuts them into
+line-sized chunks at word spaces, and renders each with a Google Fonts Thai
+face.
+
+```bash
+python make_data.py --count 60000 --out data/wiki --workers 8
+# -> data/wiki/train.tsv, val.tsv, lines/*.png, SOURCES.txt
+```
+
+| what | where it comes from | licence |
+| --- | --- | --- |
+| text | Thai Wikipedia, `th.wikipedia.org` API | CC BY-SA 4.0 |
+| fonts | `google/fonts`, 18 text + 5 display Thai families | SIL OFL 1.1 |
+| images | rendered here, Pillow + raqm | yours |
+
+Pillow renders through raqm (HarfBuzz), so tone marks and vowels land where
+the font puts them; `make_data.py` refuses to run without it. The images stay
+clean — `train.py --aug` adds the scan damage. `SOURCES.txt` records the text
+and font provenance for the model card. Use `--text corpus.txt` to render your
+own text instead of Wikipedia, and `--val` to change the validation share.
+
+Real Thai line datasets that are free to download: `mekpro/ocr_th` (Apache-2.0,
+page level), `DuckerMaster/Thai-Synth-Receipts` (MIT, word boxes you can group
+into lines) and `iapp/thai_handwriting_dataset` (Apache-2.0 as published, but it
+repackages NECTEC BEST2019, which is non-commercial — check before shipping).
+The NECTEC printed-OCR set (81k images) needs registration and is CC BY-SA-NC.
+
 ## Train (Colab / Kaggle)
 
 `somtum_colab.ipynb` is the whole loop — clone, data, train on Drive with
@@ -38,11 +68,14 @@ python train.py --train data/train.tsv --val data/val.tsv --out runs/thai --epoc
 works from any directory:
 
 ```bash
-# smoke run: 400 synthetic lines, 5 epochs
+# smoke run: 400 toy lines from a 30-word vocabulary, 5 epochs
 colab run --gpu T4 --keep --timeout 0 --session somtum colab_run.py --synthetic 400 --epochs 5
 
-# real run: a zip with train.tsv, val.tsv and the crops
-colab run --gpu T4 --keep --timeout 0 --session somtum colab_run.py --data-url https://.../lines.zip
+# real run: 60k lines from Wikipedia, built on the VM
+colab run --gpu L4 --keep --timeout 0 --session somtum colab_run.py --corpus 60000 --epochs 40
+
+# or bring your own: a zip with train.tsv, val.tsv and the crops
+colab run --gpu L4 --keep --timeout 0 --session somtum colab_run.py --data-url https://.../lines.zip
 
 colab download -s somtum /content/runs/somtum/rec.onnx ./rec.onnx
 colab stop -s somtum

@@ -1,12 +1,12 @@
 """Train somtum on a fresh Colab VM from the command line.
 
-    colab run --gpu T4 --keep --timeout 0 --session somtum colab_run.py --synthetic 4000
+    colab run --gpu T4 --keep --timeout 0 --session somtum colab_run.py --corpus 60000
 
-The script clones the repository, prepares data (synthetic, or a zip behind
---data-url), trains, exports `rec.onnx` and checks it. `--keep` leaves the VM
-up so the run can be downloaded; otherwise the VM is released and the files
-go with it. `--timeout 0` lifts the 30 s silence limit that a slow epoch can
-trip.
+The script clones the repository, prepares data (Wikipedia lines through
+`make_data.py`, the toy `--synthetic` set, or a zip behind `--data-url`),
+trains, exports `rec.onnx` and checks it. `--keep` leaves the VM up so the run
+can be downloaded; otherwise the VM is released and the files go with it.
+`--timeout 0` lifts the 30 s silence limit that a slow epoch can trip.
 
     colab download -s somtum /content/runs/somtum/rec.onnx      ./rec.onnx
     colab download -s somtum /content/runs/somtum/dict.txt      ./dict.txt
@@ -83,12 +83,10 @@ def render(text: str, path: Path, font_path: Path, size: int, pad: int) -> None:
     from PIL import Image, ImageDraw, ImageFont
 
     font = ImageFont.truetype(str(font_path), size)
-    l, t, r, b = ImageDraw.Draw(Image.new("RGB", (10, 10))).textbbox(
-        (20, 100), text, font=font, anchor="ls"
-    )
+    l, t, r, b = ImageDraw.Draw(Image.new("RGB", (1, 1))).textbbox((0, 0), text, font=font)
     im = Image.new("RGB", (r - l + 2 * pad, b - t + 2 * pad), "white")
     ImageDraw.Draw(im).text(
-        (pad - l, pad - t), text, font=font, fill=(0, 0, 0), anchor="ls"
+        (pad - l, pad - t), text, font=font, fill=(0, 0, 0)
     )
     im.save(path)
 
@@ -102,7 +100,13 @@ def split_val(train: Path, val: Path) -> None:
     print(f"split 5 %: {len(rows) - cut} train / {cut} val", flush=True)
 
 
-def prepare(args, data: Path) -> tuple[Path, Path]:
+def prepare(args, data: Path, train_dir: Path) -> tuple[Path, Path]:
+    if args.corpus:
+        run([sys.executable, "make_data.py", "--count", str(args.corpus),
+             "--out", str(data), "--workers", str(os.cpu_count() or 1)],
+            cwd=train_dir)
+        return data / "train.tsv", data / "val.tsv"
+
     data.mkdir(parents=True, exist_ok=True)
     if args.data_url:
         archive = Path("/content/data.zip")
@@ -150,7 +154,10 @@ def main() -> int:
     ap.add_argument("--repo", default=REPO, help="repository to clone on the VM")
     ap.add_argument("--ref", default="main", help="branch or tag to clone")
     ap.add_argument("--synthetic", type=int, default=4000,
-                    help="lines to render when --data-url is not given")
+                    help="toy lines from a 30-word vocabulary, when neither "
+                         "--corpus nor --data-url is given")
+    ap.add_argument("--corpus", type=int, default=0,
+                    help="build N real Thai lines from Wikipedia (make_data.py)")
     ap.add_argument("--data-url", default="",
                     help="zip with train.tsv, val.tsv and the line crops")
     ap.add_argument("--out", type=Path, default=Path("/content/runs/somtum"),
@@ -183,7 +190,7 @@ def main() -> int:
              args.repo, str(repo)])
     train_dir = repo / "crates/caelum-ocr/train"
 
-    train_tsv, val_tsv = prepare(args, Path("/content/data"))
+    train_tsv, val_tsv = prepare(args, Path("/content/data"), train_dir)
     args.out.mkdir(parents=True, exist_ok=True)
     print("run dir:", args.out, flush=True)
 
