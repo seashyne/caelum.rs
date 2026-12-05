@@ -33,12 +33,20 @@ def cer(ref: str, hyp: str) -> float:
     return prev[-1] / len(ref)
 
 
-def greedy(logits: torch.Tensor, charset: Charset) -> list[str]:
+def greedy(logits: torch.Tensor, charset: Charset, widths=None) -> list[str]:
+    """Decode each sample only up to its own width.
+
+    A batch is padded to its widest member, and the model happily emits
+    characters over that padding: decoding the whole sequence scored 0.115
+    where the sample's own frames score 0.030. The runtime decodes to the
+    line's width for the same reason (rec.rs `ctc(..., widths[k])`).
+    """
     ids = logits.argmax(2)  # (T, N)
     out = []
     for n in range(ids.shape[1]):
+        end = ids.shape[0] if widths is None else min(ids.shape[0], max(1, int(widths[n])))
         seq, prev = [], 0
-        for t in range(ids.shape[0]):
+        for t in range(end):
             i = int(ids[t, n])
             if i != 0 and i != prev:
                 seq.append(i)
@@ -51,9 +59,9 @@ def evaluate(model, loader, charset, device) -> float:
     model.eval()
     total, n = 0.0, 0
     with torch.no_grad():
-        for x, _, _, _, texts in loader:
+        for x, _, _, widths, texts in loader:
             logits = model(x.to(device))
-            for ref, hyp in zip(texts, greedy(logits, charset)):
+            for ref, hyp in zip(texts, greedy(logits, charset, widths)):
                 total += cer(ref, hyp)
                 n += 1
     return total / max(n, 1)
