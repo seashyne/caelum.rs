@@ -20,6 +20,7 @@ import json
 import os
 import random
 import re
+import shutil
 import time
 import unicodedata
 import urllib.parse
@@ -65,10 +66,22 @@ DISPLAY_FONTS = [
 BAD = re.compile(r"[\[\]{}|<>«»]|==|\bhttps?:|\.{3,}")
 
 
-def fetch(url: str, path: Path) -> None:
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=60) as r, open(path, "wb") as f:
-        f.write(r.read())
+def fetch(url: str, path: Path, tries: int = 4) -> None:
+    """Download with retries; Hugging Face answers 502 often enough to matter."""
+    part = path.with_suffix(path.suffix + ".part")
+    for attempt in range(1, tries + 1):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=120) as r, open(part, "wb") as f:
+                shutil.copyfileobj(r, f)
+            part.replace(path)
+            return
+        except Exception as e:
+            print(f"  download attempt {attempt}/{tries} failed: {e}", flush=True)
+            part.unlink(missing_ok=True)
+            if attempt == tries:
+                raise SystemExit(f"could not download {url}: {e}")
+            time.sleep(2 ** attempt)
 
 
 def api(params: dict) -> dict:
