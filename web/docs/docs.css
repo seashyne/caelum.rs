@@ -520,3 +520,24 @@ footer {
 .footer-sub {
   margin-top: 0.35rem;
 }
+
+/* Inline SVG icons (the page carries no emoji) */
+.icon {
+  width: 1em;
+  height: 1em;
+  vertical-align: -0.125em;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+#theme-icon .sun,
+[data-theme="dark"] #theme-icon .moon {
+  display: none;
+}
+
+[data-theme="dark"] #theme-icon .sun {
+  display: inline;
+}

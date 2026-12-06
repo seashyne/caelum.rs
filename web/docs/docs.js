@@ -49,7 +49,6 @@ tabs.forEach(tab => {
 
 // Dark/Light Theme Toggle (with prefers-color-scheme change listener)
 const themeBtn = document.getElementById('theme-btn');
-const themeIcon = document.getElementById('theme-icon');
 const themeText = document.getElementById('theme-text');
 const colorSchemeMq = window.matchMedia('(prefers-color-scheme: dark)');
 let currentTheme = localStorage.getItem('caelum-theme') || (colorSchemeMq.matches ? 'dark' : 'light');
@@ -57,7 +56,6 @@ let currentTheme = localStorage.getItem('caelum-theme') || (colorSchemeMq.matche
 function applyTheme(theme, persist = false) {
   currentTheme = theme;
   document.documentElement.setAttribute('data-theme', theme);
-  themeIcon.textContent = theme === 'dark' ? '☀️' : '🌙';
   themeText.textContent = theme === 'dark' ? 'Light' : 'Dark';
   if (persist) localStorage.setItem('caelum-theme', theme);
 }

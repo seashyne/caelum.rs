@@ -7,6 +7,15 @@
   <title>Caelum v0.14.0 &amp; mybot-cli — ระบบเอกสารและคู่มือการใช้งาน (Docs &amp; API)</title>
   <link rel="stylesheet" href="../shared/theme.css">
   <link rel="stylesheet" href="./docs.css">
+  <script>
+    // Apply the stored theme before first paint: with the script deferred, the
+    // buttons transition from their light colours and flash white.
+    (() => {
+      const t = localStorage.getItem('caelum-theme')
+        || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+      document.documentElement.setAttribute('data-theme', t);
+    })();
+  </script>
   <script src="./docs.js" defer></script>
 </head>
 <body>
@@ -17,7 +26,7 @@
     </a>
     <div class="header-actions">
       <a href="/" class="theme-toggle-btn chat-nav-link">
-        <span aria-hidden="true">💬</span> <span>Web Chat</span>
+        <span aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 9 9 0 0 1-3.3-.6L3 21l1.7-5.7A8.4 8.4 0 0 1 12 3a8.4 8.4 0 0 1 9 8.5z"/></svg></span> <span>Web Chat</span>
       </a>
       <a href="/somtum" class="theme-toggle-btn chat-nav-link">
         <span>somtum OCR</span>
@@ -27,7 +36,7 @@
         <span id="status-text">Checking Caelum...</span>
       </div>
       <button type="button" class="theme-toggle-btn" id="theme-btn" aria-label="Toggle theme">
-        <span id="theme-icon" aria-hidden="true">🌙</span> <span id="theme-text">Dark</span>
+        <span id="theme-icon" aria-hidden="true"><svg class="icon sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg><svg class="icon moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></span> <span id="theme-text">Dark</span>
       </button>
     </div>
   </header>
@@ -36,72 +45,72 @@
     <h1>Caelum v0.14.0 Architecture &amp; Docs</h1>
     <p>เอนจิน LLM ภาษา Pure Rust แบบ Zero-Dependency ที่รองรับ <strong>Multi-User Continuous Batching</strong>, <strong>Ultra-Low RAM</strong> (GPU 117.7 MB RSS / CPU 62 MB Idle), <strong>Speculative Decoding</strong>, <strong>On-Disk KV Cache</strong>, <strong>Split-GGUF</strong>, <strong>Qwen 3.5</strong>, <strong>Gemma 4</strong> และการ์ดจอ <strong>Intel Arc B580 (Vulkan wgpu XMX)</strong></p>
     <div class="hero-tags">
-      <span class="hero-tag">⚡ Multi-User Continuous Batching</span>
-      <span class="hero-tag">🚀 Prompt-Lookup Spec Decoding · 2.74×</span>
-      <span class="hero-tag">🪶 GPU 117.7 MB RSS · CPU Q4_0/Q8_0 KV</span>
-      <span class="hero-tag">🧩 XMX Cooperative Matrix (Q4_K/Q5_K/Q6_K)</span>
-      <span class="hero-tag">💾 On-Disk KV Prefix Cache</span>
-      <span class="hero-tag">🦀 100% Pure Rust · Split-GGUF</span>
+      <span class="hero-tag"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 3 14h7l-1 8 10-12h-7l1-8z"/></svg> Multi-User Continuous Batching</span>
+      <span class="hero-tag"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/></svg> Prompt-Lookup Spec Decoding · 2.74×</span>
+      <span class="hero-tag"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.24 12.24a6 6 0 0 0-8.49-8.49L5 10.5V19h8.5z"/><path d="M16 8 2 22"/><path d="M17.5 15H9"/></svg> GPU 117.7 MB RSS · CPU Q4_0/Q8_0 KV</span>
+      <span class="hero-tag"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M19.4 13a2 2 0 1 1 0-2h1.6a1 1 0 0 0 1-1V7a1 1 0 0 0-1-1h-3.4a2 2 0 1 1 0-2V3a1 1 0 0 0-1-1H7a1 1 0 0 0-1 1v1.6a2 2 0 1 1 0 2H3a1 1 0 0 0-1 1v3a1 1 0 0 0 1 1h1.6a2 2 0 1 1 0 2H3a1 1 0 0 0-1 1v3a1 1 0 0 0 1 1h3a2 2 0 1 0 2 2v1a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1.6a2 2 0 1 1 0-2H19a1 1 0 0 0 1-1v-3a1 1 0 0 0-1-1z"/></svg> XMX Cooperative Matrix (Q4_K/Q5_K/Q6_K)</span>
+      <span class="hero-tag"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8"/><path d="M7 3v5h8"/></svg> On-Disk KV Prefix Cache</span>
+      <span class="hero-tag"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg> 100% Pure Rust · Split-GGUF</span>
     </div>
   </section>
 
   <main class="container">
     <div class="tabs-wrapper">
       <div role="tablist" focusgroup="tablist nomemory" aria-label="Documentation Navigation">
-        <button type="button" role="tab" id="tab-quickstart" aria-selected="true" focusgroupstart>🚀 1. Quickstart &amp; CLI</button>
-        <button type="button" role="tab" id="tab-mybot" aria-selected="false">🤖 2. mybot-cli &amp; Studio</button>
-        <button type="button" role="tab" id="tab-ides" aria-selected="false">🔌 3. IDEs &amp; OpenAI SDK</button>
-        <button type="button" role="tab" id="tab-api" aria-selected="false">📡 4. API &amp; Batching Telemetry</button>
-        <button type="button" role="tab" id="tab-gpu" aria-selected="false">⚡ 5. GPU Turbo &amp; Ultra-Low RAM</button>
-        <button type="button" role="tab" id="tab-playground" aria-selected="false">🧪 6. Live API Playground</button>
+        <button type="button" role="tab" id="tab-quickstart" aria-selected="true" focusgroupstart><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/></svg> 1. Quickstart &amp; CLI</button>
+        <button type="button" role="tab" id="tab-mybot" aria-selected="false"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="10" rx="2"/><circle cx="12" cy="5" r="2"/><path d="M12 7v4"/><path d="M8 16h.01M16 16h.01"/></svg> 2. mybot-cli &amp; Studio</button>
+        <button type="button" role="tab" id="tab-ides" aria-selected="false"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z"/></svg> 3. IDEs &amp; OpenAI SDK</button>
+        <button type="button" role="tab" id="tab-api" aria-selected="false"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.2 19.1 19.1"/></svg> 4. API &amp; Batching Telemetry</button>
+        <button type="button" role="tab" id="tab-gpu" aria-selected="false"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 3 14h7l-1 8 10-12h-7l1-8z"/></svg> 5. GPU Turbo &amp; Ultra-Low RAM</button>
+        <button type="button" role="tab" id="tab-playground" aria-selected="false"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 2v7.31"/><path d="M14 9.3V1.99"/><path d="M8.5 2h7"/><path d="M14 9.3a6.5 6.5 0 1 1-4 0"/><path d="M5.52 16h12.96"/></svg> 6. Live API Playground</button>
       </div>
     </div>
 
     <!-- Panel 1: Quickstart -->
     <div role="tabpanel" id="panel-quickstart" aria-labelledby="tab-quickstart">
       <div class="panel-inner">
-        <h2>🚀 เริ่มต้นใช้งาน Caelum v0.14.0 ใน 1 นาที</h2>
+        <h2><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/></svg> เริ่มต้นใช้งาน Caelum v0.14.0 ใน 1 นาที</h2>
         <p class="lead-text">Caelum คือ LLM Inference Engine เขียนด้วย Pure Rust ที่รองรับทั้งการ์ดจอ Vulkan/Metal/DX12 (`wgpu`), CPU AVX-VNNI/AVX2 และ ARMv9 NEON พร้อม Multi-User Continuous Batching และจัดการ RAM แบบประหยัดสูงสุด</p>
 
         <h3>สถาปัตยกรรมภาพรวมของระบบ</h3>
         <div class="cards-grid">
           <div class="card">
-            <div class="card-icon" aria-hidden="true">⚡</div>
+            <div class="card-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 3 14h7l-1 8 10-12h-7l1-8z"/></svg></div>
             <div class="card-title">Caelum Engine (<code>caelum/</code>)</div>
             <div class="card-desc">รองรับ 13+ สถาปัตยกรรม (Llama, Qwen2/3/3.5, Gemma 2/3/4, Phi-3/4, DeepSeek2, StarCoder2, Mistral, Celestia) ทั้งไฟล์เดี่ยวและ Split-GGUF พร้อม Web Chat &amp; Docs ในตัว</div>
           </div>
           <div class="card">
-            <div class="card-icon" aria-hidden="true">👥</div>
+            <div class="card-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></div>
             <div class="card-title">Multi-User Continuous Batching</div>
             <div class="card-desc">ประมวลผลหลาย User พร้อมกันระดับ Iteration ด้วย <code>--slots N</code> อ่าน Weight จาก VRAM/RAM รอบเดียวต่อ Step พร้อม Per-Slot KV Prefix Cache</div>
           </div>
           <div class="card">
-            <div class="card-icon" aria-hidden="true">🪶</div>
+            <div class="card-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.24 12.24a6 6 0 0 0-8.49-8.49L5 10.5V19h8.5z"/><path d="M16 8 2 22"/><path d="M17.5 15H9"/></svg></div>
             <div class="card-title">Ultra-Low RAM (v0.12.0)</div>
             <div class="card-desc">คืนหน้า <code>mmap</code> หลังโหลดขึ้น GPU ด้วย <code>MADV_DONTNEED</code> (GPU เหลือเพียง <strong>117.7 MB RSS</strong>), Compact Tokenizer, Lazy KV Slots และ <code>--kv-q4</code> (เล็กกว่า F32 ถึง 7.11×)</div>
           </div>
           <div class="card">
-            <div class="card-icon" aria-hidden="true">🚀</div>
+            <div class="card-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/></svg></div>
             <div class="card-title">Prompt-Lookup Spec Decoding (v0.14.0)</div>
             <div class="card-desc">ร่าง N-gram จาก prompt/history แล้วตรวจใน forward pass เดียว — เร็วขึ้น <strong>2.74×</strong> บน prompt แบบ copy-heavy (97.0% acceptance) และผลลัพธ์ <strong>byte-identical</strong> กับโหมดปกติ (ปิดได้ด้วย <code>--no-spec</code>)</div>
           </div>
           <div class="card">
-            <div class="card-icon" aria-hidden="true">🧩</div>
+            <div class="card-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M19.4 13a2 2 0 1 1 0-2h1.6a1 1 0 0 0 1-1V7a1 1 0 0 0-1-1h-3.4a2 2 0 1 1 0-2V3a1 1 0 0 0-1-1H7a1 1 0 0 0-1 1v1.6a2 2 0 1 1 0 2H3a1 1 0 0 0-1 1v3a1 1 0 0 0 1 1h1.6a2 2 0 1 1 0 2H3a1 1 0 0 0-1 1v3a1 1 0 0 0 1 1h3a2 2 0 1 0 2 2v1a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1.6a2 2 0 1 1 0-2H19a1 1 0 0 0 1-1v-3a1 1 0 0 0-1-1z"/></svg></div>
             <div class="card-title">XMX Cooperative Matrix (v0.13.0)</div>
             <div class="card-desc">สร้าง SPIR-V <code>SPV_KHR_cooperative_matrix</code> เองโดยไม่เพิ่ม dependency เร่ง prefill/batching ของ <code>Q4_K</code> ได้ <strong>2.02×</strong> และ <code>Q5_K</code> ~<strong>4.6×</strong> พร้อม fallback WGSL อัตโนมัติ</div>
           </div>
           <div class="card">
-            <div class="card-icon" aria-hidden="true">💾</div>
+            <div class="card-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8"/><path d="M7 3v5h8"/></svg></div>
             <div class="card-title">On-Disk KV Prefix Cache (v0.14.0)</div>
             <div class="card-desc">แคช KV ลงดิสก์รูปแบบ <code>CKV1</code> พร้อม checksum และ fingerprint ของโมเดล — เปิดเซิร์ฟเวอร์ใหม่แล้วข้าม prefill ของ prefix เดิมได้ทันทีด้วย <code>--kv-cache-dir DIR</code></div>
           </div>
           <div class="card">
-            <div class="card-icon" aria-hidden="true">🔌</div>
+            <div class="card-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z"/></svg></div>
             <div class="card-title">OpenAI API &amp; Embeddings (v0.14.0)</div>
             <div class="card-desc">Sampler ครบ (<code>min_p</code>, penalties, <code>logit_bias</code>, <code>seed</code>), <code>finish_reason</code> ถูกต้อง, <code>usage</code> มี <code>cached_tokens</code>/<code>prefill_tps</code>/<code>decode_tps</code> และ <code>POST /v1/embeddings</code> สำหรับ RAG</div>
           </div>
           <div class="card">
-            <div class="card-icon" aria-hidden="true">💻</div>
+            <div class="card-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/></svg></div>
             <div class="card-title">Caelum Studio &amp; mybot-cli</div>
             <div class="card-desc">ทำงานร่วมกับแอปเดสก์ท็อป <strong>Caelum Studio</strong> (Tauri), <strong>mybot-cli</strong> Coding Agent และ <strong>My Bot AI</strong> Gateway ผ่าน OpenAI API 100%</div>
           </div>
@@ -137,7 +146,7 @@
         </div>
 
         <div class="callout tip">
-          <div class="callout-title">💡 RAM-Aware Auto-Repack + Lazy KV Slots</div>
+          <div class="callout-title"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18h6"/><path d="M10 22h4"/><path d="M15.09 14c.18-.98.65-1.74 1.41-2.5A4.65 4.65 0 0 0 18 8 6 6 0 0 0 6 8c0 1 .23 2.23 1.5 3.5A4.61 4.61 0 0 1 8.91 14"/></svg> RAM-Aware Auto-Repack + Lazy KV Slots</div>
           ทุก Slot ที่ยังไม่มีผู้ใช้งานจะจอง RAM เป็น <strong>0 bytes</strong> (Lazy Allocation) และระบบจะตรวจ <code>MemAvailable</code> อัตโนมัติเพื่อข้าม CPU Weight Repack หากขนาดโมเดลเกิน 55% ของ RAM ว่าง ป้องกันอาการค้างหรือ Swap Thrashing
         </div>
 
@@ -187,7 +196,7 @@
           <pre>caelum serve /path/to/model.gguf --kv-cache-dir ~/.cache/caelum/kv --slots 4 --ctx 2048 --port 8000</pre>
         </div>
         <div class="callout tip">
-          <div class="callout-title">💡 Disk KV cache ทำงานร่วมกับ Spec Decoding</div>
+          <div class="callout-title"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18h6"/><path d="M10 22h4"/><path d="M15.09 14c.18-.98.65-1.74 1.41-2.5A4.65 4.65 0 0 0 18 8 6 6 0 0 0 6 8c0 1 .23 2.23 1.5 3.5A4.61 4.61 0 0 1 8.91 14"/></svg> Disk KV cache ทำงานร่วมกับ Spec Decoding</div>
           เมื่อเปิดทั้งสองอย่าง เซิร์ฟเวอร์จะ log <code>Disk KV cache: reusing N prompt tokens</code> แล้วข้าม prefill ส่วนนั้นไปเลย — คำขอแรกหลังรีสตาร์ทจึงเร็วใกล้เคียงคำขอที่แคชอยู่ในหน่วยความจำ
         </div>
       </div>
@@ -196,7 +205,7 @@
     <!-- Panel 2: mybot-cli & Studio -->
     <div role="tabpanel" id="panel-mybot" aria-labelledby="tab-mybot" hidden="until-found">
       <div class="panel-inner">
-        <h2>🤖 การใช้งานร่วมกับ mybot-cli &amp; Caelum Studio</h2>
+        <h2><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="10" rx="2"/><circle cx="12" cy="5" r="2"/><path d="M12 7v4"/><path d="M8 16h.01M16 16h.01"/></svg> การใช้งานร่วมกับ mybot-cli &amp; Caelum Studio</h2>
         <p class="lead-text">จับคู่ <strong>Caelum v0.14.0</strong> เข้ากับ <strong>mybot-cli</strong> Coding Agent, <strong>Caelum Studio</strong> Desktop App หรือ <strong>My Bot AI</strong> เพื่อใช้งาน AI แบบ Local 100% รองรับหลาย Session พร้อมกัน</p>
 
         <h3>เชื่อมต่อ mybot-cli ใน 2 ขั้นตอน</h3>
@@ -261,7 +270,7 @@ model = "qwen2.5-7b-instruct"</pre>
     <!-- Panel 3: IDEs & OpenAI SDK -->
     <div role="tabpanel" id="panel-ides" aria-labelledby="tab-ides" hidden="until-found">
       <div class="panel-inner">
-        <h2>🔌 การเชื่อมต่อ IDEs, Cline, OpenCode และ OpenAI SDK</h2>
+        <h2><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z"/></svg> การเชื่อมต่อ IDEs, Cline, OpenCode และ OpenAI SDK</h2>
         <p class="lead-text">Caelum ปฏิบัติตามมาตรฐาน OpenAI API Specification 100% พร้อม Multi-Threaded HTTP/1.1 Server ทำให้หลาย IDE / ผู้ใช้เชื่อมต่อพร้อมกันได้โดยไม่บล็อกกัน</p>
 
         <h3>1. เชื่อมต่อกับ Cline / Roo Code / OpenCode / Continue.dev</h3>
@@ -345,7 +354,7 @@ for chunk in stream:
     <!-- Panel 4: API Specification -->
     <div role="tabpanel" id="panel-api" aria-labelledby="tab-api" hidden="until-found">
       <div class="panel-inner">
-        <h2>📡 สเปก API Endpoints &amp; Live Batching Telemetry</h2>
+        <h2><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.2 19.1 19.1"/></svg> สเปก API Endpoints &amp; Live Batching Telemetry</h2>
         <p class="lead-text">รายละเอียด Endpoint ทั้งหมดใน v0.14.0 พร้อมข้อมูลสถานะ Continuous Batching แบบเรียลไทม์บน <code>GET /health</code> (ตอบกลับเฉลี่ย 1.45 ms แม้ GPU กำลังทำงานเต็ม 4/4 slots)</p>
 
         <h3>1. GET <code>/health</code> (Live Continuous Batching Telemetry)</h3>
@@ -505,7 +514,7 @@ for chunk in stream:
     <!-- Panel 5: GPU Turbo & Ultra-Low RAM -->
     <div role="tabpanel" id="panel-gpu" aria-labelledby="tab-gpu" hidden="until-found">
       <div class="panel-inner">
-        <h2>⚡ Intel Arc B580 GPU Turbo, XMX &amp; Ultra-Low RAM (v0.14.0)</h2>
+        <h2><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 3 14h7l-1 8 10-12h-7l1-8z"/></svg> Intel Arc B580 GPU Turbo, XMX &amp; Ultra-Low RAM (v0.14.0)</h2>
         <p class="lead-text">สถาปัตยกรรม GPU Compute + Continuous Batching + ระบบคืนหน่วยความจำระดับ OS ที่วัดผลจริงบนเครื่อง Intel Core i5-13400F + Intel Arc B580 12 GB (Vulkan 1.4)</p>
 
         <div class="cards-grid">
@@ -678,7 +687,7 @@ for chunk in stream:
     <!-- Panel 6: Live Playground -->
     <div role="tabpanel" id="panel-playground" aria-labelledby="tab-playground" hidden="until-found">
       <div class="panel-inner">
-        <h2>🧪 Live API Playground</h2>
+        <h2><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 2v7.31"/><path d="M14 9.3V1.99"/><path d="M8.5 2h7"/><path d="M14 9.3a6.5 6.5 0 1 1-4 0"/><path d="M5.52 16h12.96"/></svg> Live API Playground</h2>
         <p class="lead-text">ทดสอบส่งคำขอ Prompt ไปยัง Caelum API Server ที่กำลังรันอยู่บนเครื่องของคุณแบบเรียลไทม์ (เปิดหลายแท็บทดสอบ Continuous Batching พร้อมกันได้ทันที!)</p>
 
         <div class="playground-box">
@@ -705,7 +714,7 @@ for chunk in stream:
             </div>
 
             <button type="button" class="pg-btn" id="pg-send-btn">
-              <span>⚡ ส่งคำขอไปยัง Caelum Engine</span>
+              <span><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 3 14h7l-1 8 10-12h-7l1-8z"/></svg> ส่งคำขอไปยัง Caelum Engine</span>
             </button>
           </div>
 
