@@ -153,6 +153,13 @@ before trusting it:
 python crates/caelum-ocr/scripts/parity.py page.png
 ```
 
+`scripts/eval_rec.py` compares a retrained `rec.onnx` with the OpenThai one on
+the same pages, whole pipeline and recognizer-only:
+
+```bash
+python crates/caelum-ocr/scripts/eval_rec.py --model-dir runs/thai page.png
+```
+
 ## What the model is
 
 `model.py` is a compact CRNN (~3 M parameters): four convolution blocks that

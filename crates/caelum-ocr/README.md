@@ -103,6 +103,23 @@ The exam figure is the one case where pairing raises the rate (0.033622
 against 0.032520): the concatenated text lets a line boundary absorb a few
 edits, while pairing keeps every edit inside its line.
 
+### Scoring a different recognizer
+
+`scripts/eval_rec.py` answers "what does a retrained `rec.onnx` read on real
+pages?" without touching the reference. It runs the Python runtime in
+`--ref-dir` for the reference text and `caelum-ocr` with `--model-dir` for the
+hypothesis, then reads the reference's own line crops with both recognizers
+directly, so the recognizer's own error is separate from the detector and the
+line filter:
+
+```bash
+python crates/caelum-ocr/scripts/eval_rec.py --model-dir ../somtum page.png
+```
+
+The numbers are agreement with the reference model, not accuracy against a
+corrected transcript; quote them as such.
+
+
 ## Speed (CPU, single thread, this machine)
 
 | page | Python (OpenVINO bf16) | caelum-ocr (tract f32) |
