@@ -11,8 +11,9 @@ into a versioned folder with the card, licence, notice and checksums.
 
 ```
 somtum/
-├── MODEL_CARD.md    model card (filled in by the release run)
+├── MODEL_CARD.md    model card, filled in for the release
 ├── README.md        this file, shipped inside the package
+├── REPORT.md        release report: measurements, known issues
 ├── NOTICE           attribution for the charset and the detector
 ├── config.json      runtime settings the recognizer needs
 └── package.sh       assembles dist/somtum-<version>/
@@ -26,22 +27,23 @@ Export the checkpoint first (see `../train/README.md`), then:
 ./package.sh \
   --onnx ../train/runs/thai/rec.onnx \
   --dict ../train/runs/thai/dict.txt \
-  --version 0.1.0
+  --version 1.0.0
 ```
 
 The script writes:
 
 ```
-dist/somtum-0.1.0/
+dist/somtum-1.0.0/
 ├── rec.onnx         the recognizer (renamed from the export)
 ├── rec_dict.txt     its charset, one character per line
 ├── config.json      rec.height 48, rec.color "flatten"
 ├── MODEL_CARD.md
 ├── README.md
+├── REPORT.md
 ├── NOTICE
 ├── LICENSE          Apache-2.0
 └── SHA256SUMS
-dist/somtum-0.1.0.tar.gz
+dist/somtum-1.0.0.tar.gz
 ```
 
 It refuses to run without both files and a `major.minor.patch` version, and it
@@ -53,9 +55,9 @@ The package is the recognizer half only. Put the two files into an existing
 OpenThai2.2-OCR-Text model folder:
 
 ```bash
-tar xzf somtum-0.1.0.tar.gz
-cp somtum-0.1.0/rec.onnx      "$OCR_MODEL_DIR/rec.onnx"
-cp somtum-0.1.0/rec_dict.txt  "$OCR_MODEL_DIR/rec_dict.txt"
+tar xzf somtum-1.0.0.tar.gz
+cp somtum-1.0.0/rec.onnx      "$OCR_MODEL_DIR/rec.onnx"
+cp somtum-1.0.0/rec_dict.txt  "$OCR_MODEL_DIR/rec_dict.txt"
 ```
 
 Keep `rec.height` at 48 and `rec.color` at `flatten` in `$OCR_MODEL_DIR/config.json`;
@@ -65,7 +67,7 @@ runtime are not part of this package.
 ## Verify
 
 ```bash
-cd somtum-0.1.0 && sha256sum -c SHA256SUMS
+cd somtum-1.0.0 && sha256sum -c SHA256SUMS
 ```
 
 ## Publish

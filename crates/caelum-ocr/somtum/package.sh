@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Assemble the somtum release package from a trained checkpoint export.
 #
-#   ./package.sh --onnx runs/thai/rec.onnx --dict runs/thai/dict.txt --version 0.1.0
+#   ./package.sh --onnx runs/thai/rec.onnx --dict runs/thai/dict.txt --version 1.0.0
 #
 # Writes dist/somtum-<version>/ and dist/somtum-<version>.tar.gz.
 set -euo pipefail
@@ -61,7 +61,7 @@ fi
 mkdir -p "$pkg"
 cp "$onnx" "$pkg/rec.onnx"
 cp "$dict" "$pkg/rec_dict.txt"
-cp "$here/config.json" "$here/MODEL_CARD.md" "$here/README.md" "$here/NOTICE" "$pkg/"
+cp "$here/config.json" "$here/MODEL_CARD.md" "$here/README.md" "$here/REPORT.md" "$here/NOTICE" "$pkg/"
 cp "$repo/LICENSE" "$pkg/LICENSE"
 
 if command -v sha256sum >/dev/null 2>&1; then
@@ -69,7 +69,7 @@ if command -v sha256sum >/dev/null 2>&1; then
 else
     sum="shasum -a 256"
 fi
-( cd "$pkg" && $sum rec.onnx rec_dict.txt config.json MODEL_CARD.md README.md NOTICE LICENSE > SHA256SUMS )
+( cd "$pkg" && $sum rec.onnx rec_dict.txt config.json MODEL_CARD.md README.md REPORT.md NOTICE LICENSE > SHA256SUMS )
 
 tar -C "$out" -czf "$pkg.tar.gz" "somtum-$version"
 
