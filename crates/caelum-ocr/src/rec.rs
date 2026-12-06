@@ -145,8 +145,12 @@ impl Rec {
     ) -> (String, f32, Vec<CharInfo>) {
         let mut chars = Vec::new();
         let mut probs = Vec::new();
+        // The batch is padded to the widest crop in its chunk; those frames are
+        // mid-grey, not the crop, so decoding them invents text for a model
+        // that does not emit blanks there. Stop at the frame covering `width`.
+        let limit = ((width as f32 / stride).ceil() as usize).min(t_len);
         let mut t = 0;
-        while t < t_len {
+        while t < limit {
             let mut best = 0usize;
             let mut best_p = f32::MIN;
             for c in 0..classes {
@@ -157,7 +161,7 @@ impl Rec {
                 }
             }
             let mut end = t + 1;
-            while end < t_len {
+            while end < limit {
                 let mut b = 0usize;
                 let mut bp = f32::MIN;
                 for c in 0..classes {
