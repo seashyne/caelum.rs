@@ -72,8 +72,9 @@ cd somtum-1.0.0 && sha256sum -c SHA256SUMS
 
 ## Publish
 
-The package is Apache-2.0. For a Hugging Face model repo (suggested:
-`seashyne/somtum`), upload the contents of `dist/somtum-<version>/` (not the
-tarball), keep `MODEL_CARD.md` at the root as `README.md`, and keep `NOTICE`
-and `LICENSE` alongside. Do not publish a checkpoint whose card still has `—`
-in the evaluation table.
+The package is Apache-2.0. v1.0.0 is published at
+[huggingface.co/seashyne/somtum](https://huggingface.co/seashyne/somtum). For a
+new version, upload the contents of `dist/somtum-<version>/` (not the tarball)
+with `MODEL_CARD.md` at the root as `README.md`, `NOTICE` and `LICENSE`
+alongside, and the card's relative links rewritten to GitHub URLs. Do not
+publish a checkpoint whose card still has `—` in the evaluation table.
