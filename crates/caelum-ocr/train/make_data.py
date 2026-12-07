@@ -10,8 +10,11 @@ the scan damage; the images here stay clean.
 
     python make_data.py --count 20000 --text corpus.txt --out data/mine
 
-`--text` skips the API and reads one document per line. `SOURCES.txt` in the
-output records where the text and fonts came from, for the model card.
+`--text` skips the API and reads one document per line. `--mix` splices a
+Latin word or number into a share of lines and `--latin` replaces a share with
+pure Latin text, so forms and labels are trained alongside Thai prose.
+`SOURCES.txt` in the output records where the text and fonts came from, for the
+model card.
 """
 
 import argparse
@@ -108,11 +111,95 @@ EDGE = "()[]{}«»,;:ๆฯ.\"'"
 # layer into 600+ classes that a document recognizer never needs.
 ALLOWED = {chr(c) for c in range(0x0E01, 0x0E5C)} | {chr(c) for c in range(0x20, 0x7F)}
 
+# Thai Wikipedia is 95 % Thai; forms, labels and medical notes are not. These
+# words are spliced into a share of lines (--mix) so Latin glyphs and digit
+# runs are trained, and stand alone for --latin lines.
+LATIN = """Emergency Total Date Time Name Address Telephone Email Patient
+Doctor Nurse Hospital Department Room Bed Blood Pressure Heart Rate
+Temperature Weight Height Allergy Medicine Dose Tablet Capsule Injection
+Laboratory Result Report Normal Abnormal Positive Negative High Low Sugar
+Oxygen Saturation Diagnosis Treatment Surgery Test Sample Urine Stool Chest
+Abdomen Pain Fever Cough Headache Dizziness Nausea Vomiting Diarrhea Infection
+Virus Bacteria Antibiotic Vitamin Calcium Protein Sodium Potassium Glucose
+Cholesterol Creatinine Hemoglobin Platelet White Red Cell Count Level Range
+Before After Morning Evening Night Daily Once Twice Times Week Month Year
+January February March April May June July August September October November
+December Monday Tuesday Wednesday Thursday Friday Saturday Sunday
+Code Version Model Type Size Price Amount Discount VAT Tax Invoice Receipt
+Number Page Chapter Figure Table Note Warning Caution Important Please Read
+Carefully Keep Away Children Store Dry Place Cool Shake Well Use Expiry Lot
+Batch Serial Manufacturer Company Limited Thailand Bangkok Phuket Khon Kaen
+Facebook Google Line YouTube Apple Windows Android PDF Excel Word kg cm mm km
+ml mg Baht THB USD EUR""".split()
+
+NUMBERS = ["13", "7", "2569", "2568", "1,250", "3.5", "85%", "10:30",
+           "02-123-4567", "A-1024", "No. 5", "ID 12345", "0.5", "100",
+           "24/7", "1/2", "B+", "O-", "5 mg", "500 mg"]
+
 
 def usable(text: str, lo: int, hi: int) -> bool:
     return (lo <= len(text) <= hi and thai_ratio(text) >= 0.7
             and text[0] not in EDGE and text[-1] not in EDGE
             and all(c in ALLOWED for c in text))
+
+
+def usable_mixed(text: str, lo: int, hi: int) -> bool:
+    """A Thai line carrying Latin letters or digits, as forms and labels do."""
+    if not (lo <= len(text) <= hi) or text[0] in EDGE or text[-1] in EDGE:
+        return False
+    if not all(c in ALLOWED for c in text):
+        return False
+    has_thai = any("\u0e00" <= c <= "\u0e7f" for c in text)
+    has_latin = any(c.isascii() and (c.isalpha() or c.isdigit()) for c in text)
+    return has_thai and has_latin
+
+
+def mix_line(text: str, rng: random.Random, lo: int, hi: int) -> str | None:
+    """Splice a Latin word or a number into a Thai line at a word space."""
+    words = text.split(" ")
+    for _ in range(4):
+        if rng.random() < 0.4:
+            piece = rng.choice(NUMBERS)
+        elif rng.random() < 0.2:
+            piece = f"{rng.choice(LATIN)} {rng.choice(NUMBERS)}"
+        else:
+            piece = rng.choice(LATIN)
+        pos = rng.randrange(len(words) + 1)
+        out = " ".join(words[:pos] + [piece] + words[pos:])
+        if lo <= len(out) <= hi and usable_mixed(out, lo, hi):
+            return out
+    return None
+
+
+def latin_line(rng: random.Random, lo: int, hi: int) -> str | None:
+    """A pure Latin/number line: a label, a form header, a code."""
+    for _ in range(4):
+        words = [rng.choice(LATIN) for _ in range(rng.randint(2, 5))]
+        if rng.random() < 0.5:
+            words.insert(rng.randrange(len(words) + 1), rng.choice(NUMBERS))
+        out = " ".join(words)
+        if lo <= len(out) <= hi and out[0] not in EDGE and out[-1] not in EDGE:
+            return out
+    return None
+
+
+def mix_corpus(lines: list[str], share: float, latin_share: float,
+               rng: random.Random, lo: int, hi: int) -> list[str]:
+    if share > 0:
+        n = int(len(lines) * share)
+        for i in rng.sample(range(len(lines)), min(n, len(lines))):
+            out = mix_line(lines[i], rng, lo, hi)
+            if out:
+                lines[i] = out
+    if latin_share > 0:
+        n = int(len(lines) * latin_share)
+        for i in rng.sample(range(len(lines)), min(n, len(lines))):
+            out = latin_line(rng, lo, hi)
+            if out:
+                lines[i] = out
+    print(f"  mixed: {int(len(lines) * share)} spliced, "
+          f"{int(len(lines) * latin_share)} latin", flush=True)
+    return lines
 
 
 def clean(text: str) -> str:
@@ -290,6 +377,10 @@ def main() -> int:
     ap.add_argument("--min-len", type=int, default=12, help="shortest line, characters")
     ap.add_argument("--max-len", type=int, default=64, help="longest line, characters")
     ap.add_argument("--val", type=float, default=0.02, help="validation share")
+    ap.add_argument("--mix", type=float, default=0.0,
+                    help="share of lines that get a Latin word or number spliced in")
+    ap.add_argument("--latin", type=float, default=0.0,
+                    help="share of lines replaced with pure Latin/number text")
     ap.add_argument("--size", type=int, default=36, help="median render size in px")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--workers", type=int, default=os.cpu_count() or 1,
@@ -323,6 +414,8 @@ def main() -> int:
         lines = from_parquet(args.count, rng, args.min_len, args.max_len, corpus)
         source = "Thai Wikipedia, pythainlp/thai-wiki-dataset-v3 (CC BY-SA 3.0)"
     print(f"{len(lines)} unique lines", flush=True)
+    if args.mix or args.latin:
+        lines = mix_corpus(lines, args.mix, args.latin, rng, args.min_len, args.max_len)
 
     if args.dump_text:
         args.dump_text.write_text("\n".join(lines) + "\n", encoding="utf-8")

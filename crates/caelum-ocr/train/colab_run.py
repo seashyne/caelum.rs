@@ -103,7 +103,8 @@ def split_val(train: Path, val: Path) -> None:
 def prepare(args, data: Path, train_dir: Path) -> tuple[Path, Path]:
     if args.corpus:
         run([sys.executable, "make_data.py", "--count", str(args.corpus),
-             "--max-len", str(args.max_len),
+             "--max-len", str(args.max_len), "--mix", str(args.mix),
+             "--latin", str(args.latin),
              "--out", str(data), "--workers", str(os.cpu_count() or 1)],
             cwd=train_dir)
         return data / "train.tsv", data / "val.tsv"
@@ -161,6 +162,10 @@ def main() -> int:
                     help="build N real Thai lines from Wikipedia (make_data.py)")
     ap.add_argument("--max-len", type=int, default=64,
                     help="longest rendered line for --corpus, characters")
+    ap.add_argument("--mix", type=float, default=0.0,
+                    help="share of --corpus lines with a Latin word or number spliced in")
+    ap.add_argument("--latin", type=float, default=0.0,
+                    help="share of --corpus lines replaced with pure Latin/number text")
     ap.add_argument("--data-url", default="",
                     help="zip with train.tsv, val.tsv and the line crops")
     ap.add_argument("--out", type=Path, default=Path("/content/runs/somtum"),
@@ -229,7 +234,8 @@ def main() -> int:
     print(json.dumps(metrics, indent=2), flush=True)
     print("\nresults:", args.out, flush=True)
     print("download (only if the session was kept):", flush=True)
-    for name in ("rec.onnx", "dict.txt", "metrics.json", "RESULTS.txt", "best.pt"):
+    for name in ("rec.onnx", "dict.txt", "metrics.json", "RESULTS.txt",
+                 "best.pt", "last.pt"):
         print(f"  colab download -s <session> {args.out / name} ./{name}", flush=True)
     print("  colab stop -s <session>", flush=True)
     print("without --keep the VM is released and these files are gone.", flush=True)

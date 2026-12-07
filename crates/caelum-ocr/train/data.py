@@ -60,6 +60,27 @@ def damage(im: np.ndarray) -> np.ndarray:
     return np.clip(im.astype(np.float32) * alpha + beta, 0, 255).astype(np.uint8)
 
 
+def margin(x: np.ndarray) -> np.ndarray:
+    """Blank margin inside the sample, the way a detector crop has slack.
+
+    Rendered lines were tight, so the model never met blank frames inside its
+    own width and read them as text (tails like `เพ์่0ห็่้่` at inference).
+    White 1.0 is a crop's own slack after `flatten`; 0.0 is the mid-grey a
+    batch pads with, which the width rounding can still put inside the loss.
+    """
+    h, w = x.shape[1], x.shape[2]
+    if np.random.rand() > 0.75:
+        return x
+    left = int(np.random.uniform(0, 0.3) * w)
+    right = int(np.random.uniform(0, 0.3) * w)
+    if left + right < 8:
+        return x
+    out = np.full((3, h, w + left + right), 1.0 if np.random.rand() < 0.6 else 0.0,
+                  dtype=np.float32)
+    out[:, :, left:left + w] = x
+    return out
+
+
 def prep(path: Path, augment: bool = False) -> np.ndarray:
     im = cv2.imread(str(path), cv2.IMREAD_COLOR)
     if im is None:
@@ -142,6 +163,8 @@ class Lines(Dataset):
     def __getitem__(self, i: int):
         path, text = self.rows[i]
         x = prep(path, self.augment)
+        if self.augment:
+            x = margin(x)
         return torch.from_numpy(x), self.charset.encode(text), text
 
 
