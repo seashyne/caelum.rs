@@ -117,7 +117,10 @@ python crates/caelum-ocr/scripts/eval_rec.py --model-dir ../somtum page.png
 ```
 
 The numbers are agreement with the reference model, not accuracy against a
-corrected transcript; quote them as such.
+corrected transcript; quote them as such. For the two test pages there is now
+a corrected transcript — `scripts/truth/book.tsv` and `exam.tsv`, 78 lines
+verified by hand — and `scripts/score_truth.py` scores any recognizer against
+it on the reference's own boxes. See `scripts/truth/README.md`.
 
 
 ## Speed (CPU, single thread, this machine)
