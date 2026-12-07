@@ -78,6 +78,22 @@ reference is not perfect either, so these are relative figures. They do not
 replace scoring against corrected transcripts, which the next release should
 add. Handwriting is out of scope: 0.5391 on the example note page.
 
+### Against other engines
+
+The same 58 printed snippets from `openthaigpt/thai-ocr-evaluation` (CC BY-SA
+4.0; 22 document, 12 Thai + Latin/digits, 24 photographed), each with a human
+transcript. CER after NFC + `canonical`, whitespace removed.
+
+| engine | CER | exact match |
+| :--- | :---: | :---: |
+| OpenThai2.2-OCR-Text (the reference) | **0.0749** | 69.0 % |
+| somtum 1.0.0 | 0.2360 | 36.2 % |
+| Tesseract 5, `tessdata_best` tha | 0.3058 | 31.0 % |
+
+somtum reads plain Thai documents 2.1x worse than the reference and 1.3x
+better than Tesseract; the gap is largest on lines mixing Thai with Latin or
+digits. Full method and per-category numbers: `REPORT.md`.
+
 ## Intended use
 
 - Printed Thai and English documents: books, forms, reports, exam sheets.

@@ -64,6 +64,34 @@ Recognizer-only on the reference's crops: book 0.0469, exam 0.0327 (OpenThai
 on the same crops 0.0048). Validation split: 0.0127 over 1,200 held-out
 rendered lines, no augmentation, best epoch 6.
 
+## Comparison with other engines
+
+Same 58 images from `openthaigpt/thai-ocr-evaluation` (CC BY-SA 4.0), the
+printed subsets: 22 `document`, 12 `document_enth` (Thai + Latin/digits) and
+24 `real_document` snippets, each with a human transcript. CER is corpus-level
+after NFC and the runtime's `canonical` pass, whitespace removed; exact match
+is the share of snippets with no edit at all.
+
+| engine | CER | exact | document | document_enth | real_document |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| OpenThai2.2-OCR-Text (2.02M, the reference) | **0.0749** | 69.0 % | 0.0678 | 0.1242 | 0.0564 |
+| somtum 1.0.0 | 0.2360 | 36.2 % | 0.1409 | 0.4902 | 0.2218 |
+| Tesseract 5, `tessdata_best` tha | 0.3058 | 31.0 % | 0.1816 | 0.5425 | 0.3421 |
+
+somtum is 3.1x the reference's CER overall and 1.3x better than Tesseract. The
+gap to the reference is 2.1x on plain Thai documents and 1.5x on photographed
+documents, but 3.9x on `document_enth`: mixed Thai/Latin/digit lines are the
+weak spot the limitations section already names. Typhoon OCR V2 0.8B was not
+run here (it needs vLLM on a GPU); on ThaiOCRBench full pages its card reports
+86.1 % character accuracy against 83.8 % for OpenThai2.2, a different page-level
+task and not comparable to the snippet CER above.
+
+Method: every engine runs its shipping configuration on the same files.
+somtum inherits the host model folder's line filter (`drop_below` 0.8), so the
+row is the product's behaviour, not the bare recognizer. Disabling the filter
+gives 0.2487 CER with no empty outputs instead of 10 — the filter improves the
+score, it does not hide errors.
+
 ## The padding defect
 
 `Rec::ctc` decoded every frame the ONNX graph returned. A batch is padded to

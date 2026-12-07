@@ -100,6 +100,34 @@
       </div>
     </section>
 
+    <section id="compare">
+      <h2>เทียบกับค่ายอื่น</h2>
+      <p class="lead">
+        ชุดเดียวกัน 58 ภาพจาก <code>openthaigpt/thai-ocr-evaluation</code> (CC BY-SA 4.0)
+        — 22 document, 12 document_enth (ไทย + Latin/ตัวเลข), 24 real_document
+        ทุกภาพมี transcript ที่คนแก้ไว้ · CER คิดหลัง NFC + <code>canonical</code> และตัดช่องว่าง
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>engine</th><th>CER</th><th>exact</th><th>document</th><th>document_enth</th><th>real_document</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>OpenThai2.2-OCR-Text (reference)</td><td class="num">0.0749</td><td class="num">69.0%</td><td class="num">0.0678</td><td class="num">0.1242</td><td class="num">0.0564</td></tr>
+            <tr><td>somtum 1.0.0</td><td class="num">0.2360</td><td class="num">36.2%</td><td class="num">0.1409</td><td class="num">0.4902</td><td class="num">0.2218</td></tr>
+            <tr><td>Tesseract 5 · tessdata_best tha</td><td class="num">0.3058</td><td class="num">31.0%</td><td class="num">0.1816</td><td class="num">0.5425</td><td class="num">0.3421</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p class="note">
+        somtum เป็น 3.1 เท่าของ CER reference และดีกว่า Tesseract 1.3 เท่า — ช่องว่างใหญ่สุดอยู่ที่บรรทัดไทยผสม Latin/ตัวเลข
+        (3.9 เท่า) ตรงกับข้อจำกัดที่ระบุไว้ · Typhoon OCR V2 0.8B ไม่ได้รันในชุดนี้ (ต้องใช้ vLLM บน GPU)
+        บน ThaiOCRBench full pages การ์ดของ Typhoon รายงาน 86.1% เทียบกับ 83.8% ของ OpenThai2.2 ซึ่งเป็นงานระดับหน้า ไม่เทียบตรงกับ CER ระดับบรรทัดนี้
+      </p>
+    </section>
+
     <section id="install">
       <h2>ติดตั้งใน 3 คำสั่ง</h2>
       <p class="lead">แพ็กเกจเป็นครึ่ง recognizer เท่านั้น — หย่อนไฟล์สองตัวลงในโฟลเดอร์โมเดล OpenThai2.2 ที่มี detector อยู่แล้ว</p>
