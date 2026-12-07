@@ -62,6 +62,10 @@ book lines 20, 22, 24, 27, 29, 31), URL punctuation and case
 
 ## Caveats
 
+- Only lines where the two engines disagree were reviewed; the 52 agreeing
+  lines were taken as correct without a separate visual pass. A shared error
+  would survive in the sheet, so CER against it is a slight understatement for
+  every engine.
 - The `tesseract` column is empty: the sheets were built without a
   `--tessdata-dir`, so Tesseract found no Thai model and returned nothing for
   every crop. Rebuild with `--tesseract` and the tessdata folder to fill it.

@@ -72,7 +72,7 @@ cd somtum-1.0.0 && sha256sum -c SHA256SUMS
 
 ## Publish
 
-The package is Apache-2.0. v1.0.0 is published at
+The package is Apache-2.0. It is published at
 [huggingface.co/seashyne/somtum](https://huggingface.co/seashyne/somtum). For a
 new version, upload the contents of `dist/somtum-<version>/` (not the tarball)
 with `MODEL_CARD.md` at the root as `README.md`, `NOTICE` and `LICENSE`
