@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
-  <title>somtum v1.1.0 — ตัวอ่านบรรทัดภาษาไทยสำหรับ caelum-ocr</title>
+  <title>somtum v1.1.1 — ตัวอ่านบรรทัดภาษาไทยสำหรับ caelum-ocr</title>
   <meta name="description" content="somtum เป็น line recognizer ภาษาไทย/อังกฤษที่เทรนจากศูนย์สำหรับ caelum-ocr: 3M พารามิเตอร์, ONNX 15 MB, รันบน CPU, แทน rec.onnx ของ OpenThai2.2">
   <link rel="stylesheet" href="../shared/theme.css">
   <link rel="stylesheet" href="./somtum.css">
@@ -12,7 +12,7 @@
 <body>
   <header>
     <a href="/somtum" class="brand-wrap">
-      <span class="brand-badge">Model v1.1.0</span>
+      <span class="brand-badge">Model v1.1.1</span>
       <div class="brand-title">somtum <span>OCR</span></div>
     </a>
     <div class="header-actions">
@@ -40,6 +40,7 @@
     </p>
     <div class="hero-tags">
       <span class="hero-tag">Validation CER 0.0122</span>
+      <span class="hero-tag">หน้าจริง 0.0317 / 0.0137</span>
       <span class="hero-tag">~3M พารามิเตอร์</span>
       <span class="hero-tag">ONNX 15 MB</span>
       <span class="hero-tag">รันด้วย tract · ไม่ต้องมี Python</span>
@@ -47,7 +48,7 @@
     </div>
     <div class="hero-cta">
       <a class="btn btn-primary" href="https://huggingface.co/seashyne/somtum">โหลดจาก Hugging Face</a>
-      <a class="btn" href="https://github.com/seashyne/caelum.rs/releases/tag/somtum-v1.1.0">GitHub Release</a>
+      <a class="btn" href="https://github.com/seashyne/caelum.rs/releases/tag/somtum-v1.1.1">GitHub Release</a>
       <a class="btn btn-ghost" href="#numbers">ดูตัวเลข</a>
     </div>
   </section>
@@ -56,9 +57,9 @@
     <section id="numbers">
       <h2>ตัวเลขบนหน้าจริง</h2>
       <p class="lead">
-        วัดด้วย <code>scripts/eval_rec.py</code> เทียบข้อความของ Python OpenThai2.2
-        บนหน้าเดียวกัน — เป็น <strong>ความสอดคล้องกับ reference</strong> ไม่ใช่ accuracy
-        เทียบ transcript ที่แก้มือ (ยังไม่มีชุดนั้น)
+        สองหน้าทดสอบ (หนังสือ 35 บรรทัด, ข้อสอบ 43 บรรทัด) มี <strong>transcript ที่แก้มือแล้ว
+        78 บรรทัด</strong> — CER เทียบ transcript คือ accuracy จริง ส่วน CER เทียบข้อความของ
+        Python OpenThai2.2 บนหน้าเดียวกันคือ <strong>ความสอดคล้องกับ reference</strong> แยกตารางไว้ให้ดู
       </p>
 
       <div class="metrics">
@@ -68,21 +69,43 @@
           <div class="metric-note">1,200 บรรทัดที่กันไว้</div>
         </div>
         <div class="metric">
-          <div class="metric-value">0.0295</div>
-          <div class="metric-label">หน้าหนังสือ</div>
-          <div class="metric-note">35/35 บรรทัด · 2,103 ตัวอักษร</div>
+          <div class="metric-value">0.0317</div>
+          <div class="metric-label">หน้าหนังสือ · แก้มือ</div>
+          <div class="metric-note">35 บรรทัด · exact 48.6%</div>
         </div>
         <div class="metric">
-          <div class="metric-value">0.0224</div>
-          <div class="metric-label">ข้อสอบ dense Thai</div>
-          <div class="metric-note">43/43 บรรทัด · 1,725 ตัวอักษร</div>
+          <div class="metric-value">0.0137</div>
+          <div class="metric-label">ข้อสอบ · แก้มือ</div>
+          <div class="metric-note">43 บรรทัด · exact 65.1%</div>
         </div>
         <div class="metric metric-muted">
-          <div class="metric-value">0.0048</div>
+          <div class="metric-value">0.0169</div>
           <div class="metric-label">OpenThai2.2 (อ้างอิง)</div>
-          <div class="metric-note">บน crop ชุดเดียวกัน</div>
+          <div class="metric-note">หน้าหนังสือ · ข้อสอบ 0.0062</div>
         </div>
       </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>engine</th><th>หนังสือ CER</th><th>หนังสือ exact</th><th>ข้อสอบ CER</th><th>ข้อสอบ exact</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>OpenThai2.2-OCR-Text (reference)</td><td class="num">0.0169</td><td class="num">57.1%</td><td class="num">0.0062</td><td class="num">81.4%</td></tr>
+            <tr><td>somtum 1.1.1</td><td class="num">0.0317</td><td class="num">48.6%</td><td class="num">0.0137</td><td class="num">65.1%</td></tr>
+            <tr><td>somtum 1.0.0</td><td class="num">0.0486</td><td class="num">34.3%</td><td class="num">0.0218</td><td class="num">41.9%</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p class="note">
+        ทุก engine อ่าน crop จาก box ของ reference ตัวเดียวกัน จึงวัดการอ่าน ไม่ใช่วิเคราะห์ layout ·
+        reference เองก็ไม่สมบูรณ์: 0.0169/0.0062 คือ error จริงของมัน ไม่ใช่เพดาน ·
+        ตัวเลข 0.0048 ที่เคยขึ้นหน้านี้เป็น agreement ระหว่างสอง engine ไม่ใช่ accuracy ·
+        v1.1.1 ใช้ <code>rec.onnx</code> ตัวเดียวกับ 1.1.0
+      </p>
+
+      <p class="lead">ความสอดคล้องกับ reference — ทั้ง pipeline และ recognizer อย่างเดียว เทียบข้อความของ OpenThai2.2</p>
 
       <div class="table-wrap">
         <table>
@@ -115,7 +138,7 @@
           </thead>
           <tbody>
             <tr><td>OpenThai2.2-OCR-Text (reference)</td><td class="num">0.0749</td><td class="num">69.0%</td><td class="num">0.0678</td><td class="num">0.1242</td><td class="num">0.0564</td></tr>
-            <tr><td>somtum 1.1.0</td><td class="num">0.1916</td><td class="num">46.6%</td><td class="num">0.1003</td><td class="num">0.3987</td><td class="num">0.1992</td></tr>
+            <tr><td>somtum 1.1.1</td><td class="num">0.1916</td><td class="num">46.6%</td><td class="num">0.1003</td><td class="num">0.3987</td><td class="num">0.1992</td></tr>
             <tr><td>somtum 1.0.0</td><td class="num">0.2360</td><td class="num">36.2%</td><td class="num">0.1409</td><td class="num">0.4902</td><td class="num">0.2218</td></tr>
             <tr><td>Tesseract 5 · tessdata_best tha</td><td class="num">0.3058</td><td class="num">31.0%</td><td class="num">0.1816</td><td class="num">0.5425</td><td class="num">0.3421</td></tr>
           </tbody>
@@ -123,7 +146,7 @@
       </div>
 
       <p class="note">
-        somtum 1.1.0 เป็น 2.6 เท่าของ CER reference และดีกว่า Tesseract 1.6 เท่า — ดีขึ้น 19% จาก v1.0.0 ทุกหมวด
+        somtum 1.1.1 เป็น 2.6 เท่าของ CER reference และดีกว่า Tesseract 1.6 เท่า — ดีขึ้น 19% จาก v1.0.0 ทุกหมวด
         ช่องว่างใหญ่สุดยังอยู่ที่บรรทัดไทยผสม Latin/ตัวเลข (3.2 เท่า) · ถ้าใส่ <code>rec2</code> ของ host ไว้ด้วยจะได้ 0.1878
         · Typhoon OCR V2 0.8B ไม่ได้รันในชุดนี้ (ต้องใช้ vLLM บน GPU)
         บน ThaiOCRBench full pages การ์ดของ Typhoon รายงาน 86.1% เทียบกับ 83.8% ของ OpenThai2.2 ซึ่งเป็นงานระดับหน้า ไม่เทียบตรงกับ CER ระดับบรรทัดนี้
@@ -175,7 +198,7 @@ cp somtum/rec_dict.txt  "$OCR_MODEL_DIR/rec_dict.txt"</code></pre>
         <div class="card">
           <div class="card-icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3 8 4-16 3 8h4"/></svg></div>
           <div class="card-title">วัดซ้ำได้</div>
-          <div class="card-desc"><code>eval_rec.py --model-dir</code> เทียบโมเดลใหม่กับ reference ได้ทุกครั้ง ทั้งแบบทั้ง pipeline และ recognizer อย่างเดียว</div>
+          <div class="card-desc"><code>eval_rec.py</code> เทียบโมเดลใหม่กับ reference และ <code>score_truth.py</code> ให้คะแนนเทียบ transcript ที่แก้มือ — วัดซ้ำได้ทุกครั้ง</div>
         </div>
       </div>
     </section>
@@ -183,7 +206,7 @@ cp somtum/rec_dict.txt  "$OCR_MODEL_DIR/rec_dict.txt"</code></pre>
     <section id="limits">
       <h2>ข้อจำกัดที่ต้องรู้</h2>
       <ul class="limits">
-        <li><strong>ภาษาไทยพิมพ์ดี อังกฤษ/ตัวเลขในบรรทัดไทยยังอ่อนที่สุด</strong> — v1.1.0 ลด CER หมวดนี้ได้ 19% แต่ <code>emergency</code> ยังอาจได้ mark ไทยติดมา และ <code>13</code> อาจอ่านเป็น <code>ป0</code></li>
+        <li><strong>ภาษาไทยพิมพ์ดี อังกฤษ/ตัวเลขในบรรทัดไทยยังอ่อนที่สุด</strong> — v1.1.1 ลด CER หมวดนี้ได้ 19% แต่ <code>emergency</code> ยังอาจได้ mark ไทยติดมา และ <code>13</code> อาจอ่านเป็น <code>ป0</code></li>
         <li><strong>ลายมือ/ป้าย/scene text</strong> อยู่นอกขอบเขต</li>
         <li><strong>ระดับบรรทัดเท่านั้น</strong> — ไม่มี detector, ไม่มีตาราง/Markdown</li>
         <li><strong>Batch padding</strong> — runtime ต้องหยุด decode ที่ frame ของ crop (แก้แล้วใน <code>affef21</code>)</li>
@@ -198,9 +221,9 @@ cp somtum/rec_dict.txt  "$OCR_MODEL_DIR/rec_dict.txt"</code></pre>
           <span class="link-title">Hugging Face</span>
           <span class="link-desc">seashyne/somtum — โมเดลและ model card</span>
         </a>
-        <a class="link-card" href="https://github.com/seashyne/caelum.rs/releases/tag/somtum-v1.1.0">
+        <a class="link-card" href="https://github.com/seashyne/caelum.rs/releases/tag/somtum-v1.1.1">
           <span class="link-title">GitHub Release</span>
-          <span class="link-desc">somtum-v1.1.0 — tarball + sha256</span>
+          <span class="link-desc">somtum-v1.1.1 — tarball + sha256</span>
         </a>
         <a class="link-card" href="https://github.com/seashyne/caelum.rs/blob/main/crates/caelum-ocr/somtum/MODEL_CARD.md">
           <span class="link-title">Model card</span>
@@ -208,14 +231,14 @@ cp somtum/rec_dict.txt  "$OCR_MODEL_DIR/rec_dict.txt"</code></pre>
         </a>
         <a class="link-card" href="https://github.com/seashyne/caelum.rs/blob/main/crates/caelum-ocr/somtum/REPORT.md">
           <span class="link-title">Release report</span>
-          <span class="link-desc">วิธีวัด, ก่อน/หลัง margin, ตัวเลข v1.1.0</span>
+          <span class="link-desc">วิธีวัด, transcript แก้มือ, ก่อน/หลัง margin, ตัวเลข v1.1.1</span>
         </a>
       </div>
     </section>
   </main>
 
   <footer>
-    <span>somtum v1.1.0 · Apache-2.0 · สร้างโดย SEASHYNE</span>
+    <span>somtum v1.1.1 · Apache-2.0 · สร้างโดย SEASHYNE</span>
     <span><a href="https://github.com/seashyne/caelum.rs">github.com/seashyne/caelum.rs</a></span>
   </footer>
 
