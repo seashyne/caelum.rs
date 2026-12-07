@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
     paths:
+      - "web/home/**"
       - "web/somtum/**"
       - "web/shared/theme.css"
       - ".github/workflows/pages.yml"
@@ -20,7 +21,7 @@ concurrency:
 
 jobs:
   deploy:
-    name: Deploy /somtum
+    name: Deploy site
     runs-on: ubuntu-latest
     environment:
       name: github-pages
