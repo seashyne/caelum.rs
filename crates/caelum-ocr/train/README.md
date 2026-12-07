@@ -51,6 +51,13 @@ clean — `train.py --aug` adds the scan damage. `SOURCES.txt` records the text
 and font provenance for the model card. Use `--text corpus.txt` to render your
 own text instead of Wikipedia, and `--val` to change the validation share.
 
+Thai Wikipedia is almost all Thai, so the corpus needs help for forms and
+labels: `--mix 0.15` splices a Latin word or number into 15 % of lines at a
+word space, and `--latin 0.03` replaces 3 % with Latin/number-only text. The
+v1.1.0 run used both. `train.py --aug` also pads 75 % of training samples with
+white or mid-grey margins inside the loss width (`data.py margin()`), so the
+model learns that a crop's own slack is blank instead of reading it as text.
+
 Real Thai line datasets that are free to download: `mekpro/ocr_th` (Apache-2.0,
 page level), `DuckerMaster/Thai-Synth-Receipts` (MIT, word boxes you can group
 into lines) and `iapp/thai_handwriting_dataset` (Apache-2.0 as published, but it
@@ -78,8 +85,9 @@ works from any directory:
 # smoke run: 400 toy lines from a 30-word vocabulary, 5 epochs
 colab run --gpu T4 --keep --timeout 0 --session somtum colab_run.py --synthetic 400 --epochs 5
 
-# real run: 60k lines from Wikipedia, built on the VM
-colab run --gpu L4 --keep --timeout 0 --session somtum colab_run.py --corpus 60000 --epochs 40
+# real run: 60k lines from Wikipedia with Latin/digit mixing, built on the VM
+colab run --gpu L4 --keep --timeout 0 --session somtum colab_run.py \
+    --corpus 60000 --mix 0.15 --latin 0.03 --epochs 20 --batch 32
 
 # or bring your own: a zip with train.tsv, val.tsv and the crops
 colab run --gpu L4 --keep --timeout 0 --session somtum colab_run.py --data-url https://.../lines.zip

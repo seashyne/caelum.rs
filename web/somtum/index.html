@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
-  <title>somtum v1.0.0 — ตัวอ่านบรรทัดภาษาไทยสำหรับ caelum-ocr</title>
+  <title>somtum v1.1.0 — ตัวอ่านบรรทัดภาษาไทยสำหรับ caelum-ocr</title>
   <meta name="description" content="somtum เป็น line recognizer ภาษาไทย/อังกฤษที่เทรนจากศูนย์สำหรับ caelum-ocr: 3M พารามิเตอร์, ONNX 15 MB, รันบน CPU, แทน rec.onnx ของ OpenThai2.2">
   <link rel="stylesheet" href="../shared/theme.css">
   <link rel="stylesheet" href="./somtum.css">
@@ -12,7 +12,7 @@
 <body>
   <header>
     <a href="/somtum" class="brand-wrap">
-      <span class="brand-badge">Model v1.0.0</span>
+      <span class="brand-badge">Model v1.1.0</span>
       <div class="brand-title">somtum <span>OCR</span></div>
     </a>
     <div class="header-actions">
@@ -39,7 +39,7 @@
       OpenThai2.2-OCR-Text ตัวตรวจจับบรรทัดยังใช้ของเดิม — somtum อ่านข้อความในบรรทัดนั้น
     </p>
     <div class="hero-tags">
-      <span class="hero-tag">Validation CER 0.0127</span>
+      <span class="hero-tag">Validation CER 0.0122</span>
       <span class="hero-tag">~3M พารามิเตอร์</span>
       <span class="hero-tag">ONNX 15 MB</span>
       <span class="hero-tag">รันด้วย tract · ไม่ต้องมี Python</span>
@@ -47,7 +47,7 @@
     </div>
     <div class="hero-cta">
       <a class="btn btn-primary" href="https://huggingface.co/seashyne/somtum">โหลดจาก Hugging Face</a>
-      <a class="btn" href="https://github.com/seashyne/caelum.rs/releases/tag/somtum-v1.0.0">GitHub Release</a>
+      <a class="btn" href="https://github.com/seashyne/caelum.rs/releases/tag/somtum-v1.1.0">GitHub Release</a>
       <a class="btn btn-ghost" href="#numbers">ดูตัวเลข</a>
     </div>
   </section>
@@ -63,17 +63,17 @@
 
       <div class="metrics">
         <div class="metric">
-          <div class="metric-value">0.0127</div>
+          <div class="metric-value">0.0122</div>
           <div class="metric-label">validation CER</div>
           <div class="metric-note">1,200 บรรทัดที่กันไว้</div>
         </div>
         <div class="metric">
-          <div class="metric-value">0.0758</div>
+          <div class="metric-value">0.0295</div>
           <div class="metric-label">หน้าหนังสือ</div>
-          <div class="metric-note">34/35 บรรทัด · 2,103 ตัวอักษร</div>
+          <div class="metric-note">35/35 บรรทัด · 2,103 ตัวอักษร</div>
         </div>
         <div class="metric">
-          <div class="metric-value">0.0284</div>
+          <div class="metric-value">0.0224</div>
           <div class="metric-label">ข้อสอบ dense Thai</div>
           <div class="metric-note">43/43 บรรทัด · 1,725 ตัวอักษร</div>
         </div>
@@ -90,11 +90,11 @@
             <tr><th>การวัด</th><th>somtum</th><th>หมายเหตุ</th></tr>
           </thead>
           <tbody>
-            <tr><td>หน้าหนังสือ · ทั้ง pipeline</td><td class="num">0.0758</td><td>34/35 บรรทัด</td></tr>
-            <tr><td>หน้าหนังสือ · recognizer อย่างเดียว</td><td class="num">0.0469</td><td>crop เดียวกับ reference</td></tr>
-            <tr><td>ข้อสอบ · ทั้ง pipeline</td><td class="num">0.0284</td><td>43/43 บรรทัด</td></tr>
-            <tr><td>ข้อสอบ · recognizer อย่างเดียว</td><td class="num">0.0327</td><td>crop เดียวกับ reference</td></tr>
-            <tr><td>ลายมือ</td><td class="num">0.5391</td><td>นอกขอบเขตของโมเดล</td></tr>
+            <tr><td>หน้าหนังสือ · ทั้ง pipeline</td><td class="num">0.0295</td><td>35/35 บรรทัด</td></tr>
+            <tr><td>หน้าหนังสือ · recognizer อย่างเดียว</td><td class="num">0.0304</td><td>crop เดียวกับ reference</td></tr>
+            <tr><td>ข้อสอบ · ทั้ง pipeline</td><td class="num">0.0224</td><td>43/43 บรรทัด</td></tr>
+            <tr><td>ข้อสอบ · recognizer อย่างเดียว</td><td class="num">0.0232</td><td>crop เดียวกับ reference</td></tr>
+            <tr><td>ลายมือ</td><td class="num">0.6112</td><td>นอกขอบเขตของโมเดล</td></tr>
           </tbody>
         </table>
       </div>
@@ -115,6 +115,7 @@
           </thead>
           <tbody>
             <tr><td>OpenThai2.2-OCR-Text (reference)</td><td class="num">0.0749</td><td class="num">69.0%</td><td class="num">0.0678</td><td class="num">0.1242</td><td class="num">0.0564</td></tr>
+            <tr><td>somtum 1.1.0</td><td class="num">0.1916</td><td class="num">46.6%</td><td class="num">0.1003</td><td class="num">0.3987</td><td class="num">0.1992</td></tr>
             <tr><td>somtum 1.0.0</td><td class="num">0.2360</td><td class="num">36.2%</td><td class="num">0.1409</td><td class="num">0.4902</td><td class="num">0.2218</td></tr>
             <tr><td>Tesseract 5 · tessdata_best tha</td><td class="num">0.3058</td><td class="num">31.0%</td><td class="num">0.1816</td><td class="num">0.5425</td><td class="num">0.3421</td></tr>
           </tbody>
@@ -122,8 +123,9 @@
       </div>
 
       <p class="note">
-        somtum เป็น 3.1 เท่าของ CER reference และดีกว่า Tesseract 1.3 เท่า — ช่องว่างใหญ่สุดอยู่ที่บรรทัดไทยผสม Latin/ตัวเลข
-        (3.9 เท่า) ตรงกับข้อจำกัดที่ระบุไว้ · Typhoon OCR V2 0.8B ไม่ได้รันในชุดนี้ (ต้องใช้ vLLM บน GPU)
+        somtum 1.1.0 เป็น 2.6 เท่าของ CER reference และดีกว่า Tesseract 1.6 เท่า — ดีขึ้น 19% จาก v1.0.0 ทุกหมวด
+        ช่องว่างใหญ่สุดยังอยู่ที่บรรทัดไทยผสม Latin/ตัวเลข (3.2 เท่า) · ถ้าใส่ <code>rec2</code> ของ host ไว้ด้วยจะได้ 0.1878
+        · Typhoon OCR V2 0.8B ไม่ได้รันในชุดนี้ (ต้องใช้ vLLM บน GPU)
         บน ThaiOCRBench full pages การ์ดของ Typhoon รายงาน 86.1% เทียบกับ 83.8% ของ OpenThai2.2 ซึ่งเป็นงานระดับหน้า ไม่เทียบตรงกับ CER ระดับบรรทัดนี้
       </p>
     </section>
@@ -168,7 +170,7 @@ cp somtum/rec_dict.txt  "$OCR_MODEL_DIR/rec_dict.txt"</code></pre>
         <div class="card">
           <div class="card-icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="m2 12 10 5 10-5"/><path d="m2 17 10 5 10-5"/></svg></div>
           <div class="card-title">ข้อมูลเทรน</div>
-          <div class="card-desc">58,800 บรรทัดจาก Thai Wikipedia เรนเดอร์ด้วยฟอนต์ไทย 23 ตัว กรองเหลือช่วง Thai + ASCII ที่พิมพ์ได้ · 168 classes · L4 6 epochs</div>
+          <div class="card-desc">58,800 บรรทัดจาก Thai Wikipedia + 15% ที่เติมคำอังกฤษ/ตัวเลข และ 3% Latin ล้วน · ฟอนต์ไทย 23 ตัว · 169 classes · T4 20 epochs · margin ขาว/เทาใน loss width</div>
         </div>
         <div class="card">
           <div class="card-icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3 8 4-16 3 8h4"/></svg></div>
@@ -181,7 +183,7 @@ cp somtum/rec_dict.txt  "$OCR_MODEL_DIR/rec_dict.txt"</code></pre>
     <section id="limits">
       <h2>ข้อจำกัดที่ต้องรู้</h2>
       <ul class="limits">
-        <li><strong>ภาษาไทยพิมพ์ดี อังกฤษ/ตัวเลขในบรรทัดไทยยังอ่อน</strong> — <code>emergency</code> อาจได้ mark ไทยติดมา, <code>13</code> อาจอ่านเป็น <code>ป0</code></li>
+        <li><strong>ภาษาไทยพิมพ์ดี อังกฤษ/ตัวเลขในบรรทัดไทยยังอ่อนที่สุด</strong> — v1.1.0 ลด CER หมวดนี้ได้ 19% แต่ <code>emergency</code> ยังอาจได้ mark ไทยติดมา และ <code>13</code> อาจอ่านเป็น <code>ป0</code></li>
         <li><strong>ลายมือ/ป้าย/scene text</strong> อยู่นอกขอบเขต</li>
         <li><strong>ระดับบรรทัดเท่านั้น</strong> — ไม่มี detector, ไม่มีตาราง/Markdown</li>
         <li><strong>Batch padding</strong> — runtime ต้องหยุด decode ที่ frame ของ crop (แก้แล้วใน <code>affef21</code>)</li>
@@ -196,9 +198,9 @@ cp somtum/rec_dict.txt  "$OCR_MODEL_DIR/rec_dict.txt"</code></pre>
           <span class="link-title">Hugging Face</span>
           <span class="link-desc">seashyne/somtum — โมเดลและ model card</span>
         </a>
-        <a class="link-card" href="https://github.com/seashyne/caelum.rs/releases/tag/somtum-v1.0.0">
+        <a class="link-card" href="https://github.com/seashyne/caelum.rs/releases/tag/somtum-v1.1.0">
           <span class="link-title">GitHub Release</span>
-          <span class="link-desc">somtum-v1.0.0 — tarball + sha256</span>
+          <span class="link-desc">somtum-v1.1.0 — tarball + sha256</span>
         </a>
         <a class="link-card" href="https://github.com/seashyne/caelum.rs/blob/main/crates/caelum-ocr/somtum/MODEL_CARD.md">
           <span class="link-title">Model card</span>
@@ -206,14 +208,14 @@ cp somtum/rec_dict.txt  "$OCR_MODEL_DIR/rec_dict.txt"</code></pre>
         </a>
         <a class="link-card" href="https://github.com/seashyne/caelum.rs/blob/main/crates/caelum-ocr/somtum/REPORT.md">
           <span class="link-title">Release report</span>
-          <span class="link-desc">วิธีวัด, ก่อน/หลังแก้ padding, แผน v2</span>
+          <span class="link-desc">วิธีวัด, ก่อน/หลัง margin, ตัวเลข v1.1.0</span>
         </a>
       </div>
     </section>
   </main>
 
   <footer>
-    <span>somtum v1.0.0 · Apache-2.0 · สร้างโดย SEASHYNE</span>
+    <span>somtum v1.1.0 · Apache-2.0 · สร้างโดย SEASHYNE</span>
     <span><a href="https://github.com/seashyne/caelum.rs">github.com/seashyne/caelum.rs</a></span>
   </footer>
 

@@ -20,10 +20,12 @@ OpenThai2.2-OCR-Text: the detector still finds the lines, somtum reads them.
 Built by **SEASHYNE** — [github.com/seashyne](https://github.com/seashyne) ·
 [caelum.rs](https://github.com/seashyne/caelum.rs)
 
-> **Status: v1.0.0 (2026-12-06).** First release. It reads printed Thai well
-> and English/digits less well; the numbers below are agreement with the
-> OpenThai2.2 reference, not accuracy against corrected transcripts. Treat it
-> as a working recognizer, not as a replacement that matches the reference.
+> **Status: v1.1.0 (2026-12-07).** Second release. Trained with blank margins
+> inside the loss width and a corpus that carries Latin words and digits, it
+> cuts the benchmark CER by 19 % against v1.0.0 and keeps every line of the two
+> test pages. The numbers below are agreement with the OpenThai2.2 reference,
+> not accuracy against corrected transcripts. Treat it as a working
+> recognizer, not as a replacement that matches the reference.
 
 ## What it is
 
@@ -41,19 +43,20 @@ Built by **SEASHYNE** — [github.com/seashyne](https://github.com/seashyne) ·
 
 | item | value |
 | :--- | :--- |
-| data | line crops + transcripts rendered from Thai Wikipedia (`pythainlp/thai-wiki-dataset-v3`), 23 Google Fonts Thai faces, filtered to the Thai block plus printable ASCII |
+| data | line crops + transcripts rendered from Thai Wikipedia (`pythainlp/thai-wiki-dataset-v3`), 23 Google Fonts Thai faces, filtered to the Thai block plus printable ASCII; 15 % of lines carry a spliced Latin word or number, 3 % are Latin/number-only |
 | training lines | 58,800 |
-| validation lines | 1,200 (5 %, held out) |
-| charset size | 168 classes (166 characters + CTC blank + space) |
-| augmentation | rotation ±1.5°, downscale 0.55–0.9×, Gaussian blur, uneven shading, sensor noise, jpeg ringing, brightness/contrast jitter (`--aug`) |
-| optimizer / schedule | AdamW, lr 3e-4, weight decay 1e-4, cosine annealing over the run |
-| hardware | one NVIDIA L4 (Colab) |
-| epochs | 6 (best at epoch 6, still improving) |
+| validation lines | 1,200 (2 %, held out; same mix as training) |
+| charset size | 169 classes (167 characters + CTC blank + space) |
+| augmentation | rotation ±1.5°, downscale 0.55–0.9×, Gaussian blur, uneven shading, sensor noise, jpeg ringing, brightness/contrast jitter (`--aug`), plus white or mid-grey margins up to 30 % per side inside the loss width |
+| optimizer / schedule | AdamW, lr 1e-3, weight decay 1e-4, cosine annealing over the run |
+| hardware | one NVIDIA T4 (Colab) |
+| epochs | 20 (best at epoch 20, still improving) |
 
 `--aug` is not optional: the runtime warps and resamples every line, and a
 model trained on untouched crops degrades badly through the pipeline (a
-40-line synthetic smoke run went from 0.2214 to 0.0110 CER with it). See
-`../train/README.md`.
+40-line synthetic smoke run went from 0.2214 to 0.0110 CER with it). The
+margins are the v1.1.0 change: v1.0.0 only ever saw tight crops and read a
+crop's own slack as text. See `../train/README.md`.
 
 ## Evaluation
 
@@ -64,11 +67,11 @@ example set (a printed book page and a dense exam sheet).
 
 | evaluation | CER | notes |
 | :--- | :---: | :--- |
-| validation split | **0.0127** | 1,200 held-out lines, no augmentation |
-| printed book page, whole pipeline | 0.0758 | 35 lines, 2,103 reference characters, 34/35 lines kept |
-| dense exam sheet, whole pipeline | 0.0284 | 43 lines, 1,725 reference characters, 43/43 lines kept |
-| printed book page, recognizer only | 0.0469 | same crops the reference reads |
-| dense exam sheet, recognizer only | 0.0327 | same crops the reference reads |
+| validation split | **0.0122** | 1,200 held-out lines, no augmentation |
+| printed book page, whole pipeline | 0.0295 | 35 lines, 2,103 reference characters, 35/35 lines kept |
+| dense exam sheet, whole pipeline | 0.0224 | 43 lines, 1,725 reference characters, 43/43 lines kept |
+| printed book page, recognizer only | 0.0304 | same crops the reference reads |
+| dense exam sheet, recognizer only | 0.0232 | same crops the reference reads |
 | OpenThai2.2 on those crops | 0.0048 | the reference, for scale |
 
 **What these numbers are.** There is no corrected transcript for those pages,
@@ -76,7 +79,7 @@ so the reference text is the Python OpenThai2.2 runtime's own output: the
 table measures agreement with the reference, not accuracy against truth. The
 reference is not perfect either, so these are relative figures. They do not
 replace scoring against corrected transcripts, which the next release should
-add. Handwriting is out of scope: 0.5391 on the example note page.
+add. Handwriting is out of scope: 0.6112 on the example note page.
 
 ### Against other engines
 
@@ -87,12 +90,16 @@ transcript. CER after NFC + `canonical`, whitespace removed.
 | engine | CER | exact match |
 | :--- | :---: | :---: |
 | OpenThai2.2-OCR-Text (the reference) | **0.0749** | 69.0 % |
+| somtum 1.1.0 | 0.1916 | 46.6 % |
 | somtum 1.0.0 | 0.2360 | 36.2 % |
 | Tesseract 5, `tessdata_best` tha | 0.3058 | 31.0 % |
 
-somtum reads plain Thai documents 2.1x worse than the reference and 1.3x
-better than Tesseract; the gap is largest on lines mixing Thai with Latin or
-digits. Full method and per-category numbers: `REPORT.md`.
+somtum 1.1.0 is 2.6x the reference's CER (1.5x on plain Thai documents, 3.2x
+on lines mixing Thai with Latin or digits) and 1.6x better than Tesseract;
+v1.1.0 cut the error by 19 % against v1.0.0, and the mixed-language category
+by 19 % too. With the host folder's second recognizer (`rec2`) present, 1.1.0
+scores 0.1878 (1.0.0: 0.2462). Full method and per-category numbers:
+`REPORT.md`.
 
 ## Intended use
 
@@ -105,17 +112,17 @@ digits. Full method and per-category numbers: `REPORT.md`.
 
 - **Printed text only.** Handwriting, scene text and stylised display faces are
   out of scope.
-- **Latin and digits inside Thai lines are the weak spot.** A Latin word can
-  pick up a Thai mark (`emergency` -> `emergūency`) and a number can be
-  misread (`13` -> `ป0`); lines that are Latin only read well.
+- **Latin and digits inside Thai lines are still the weak spot**, though v1.1.0
+  cut that category by 19 % (0.3987 CER against 0.4902 for v1.0.0). A Latin
+  word can still pick up a Thai mark and a number can still be misread; lines
+  that are Latin only read well.
 - **Line level.** The caller must crop lines; the detector is not included.
 - **No tables or Markdown.** This is the text recognizer, not the Markdown
   model.
-- **Batch padding.** The model emits text over the mid-grey padding a runtime
-  adds when batching crops of different widths. A runtime must decode only the
-  frames the crop covers (`caelum-ocr` does since commit `affef21`); the
-  original Python runtime decodes the padding and will show garbage at line
-  ends with this model.
+- **Batch padding.** v1.1.0 is trained with blank margins, but a runtime should
+  still decode only the frames the crop covers (`caelum-ocr` does since commit
+  `affef21`); the Python reference runtime decodes the batch padding and can
+  append characters at line ends.
 - Thai mark order, sara am and legacy glyphs are normalised by the runtime's
   `canonical` pass, not by the model.
 - Quality on a domain depends on that domain being in the training data;
