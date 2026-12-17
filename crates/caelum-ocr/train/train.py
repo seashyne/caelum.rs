@@ -12,6 +12,7 @@ import argparse
 import json
 import math
 import random
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -78,14 +79,22 @@ def main() -> int:
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--hidden", type=int, default=256)
     ap.add_argument("--workers", type=int, default=2)
+    ap.add_argument("--pad-to", type=int, help="pad every batch to this width (one XPU kernel shape)")
     ap.add_argument("--aug", action="store_true", help="brightness/contrast jitter")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--resume", type=Path, help="continue from a run's last.pt")
+    ap.add_argument("--reset-best", action="store_true",
+                    help="ignore the checkpoint's best CER (a different val set)")
     args = ap.parse_args()
 
     random.seed(args.seed)
     torch.manual_seed(args.seed)
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    if torch.cuda.is_available():
+        device = "cuda"
+    elif hasattr(torch, "xpu") and torch.xpu.is_available():
+        device = "xpu"  # Intel Arc / Battlemage through the XPU build
+    else:
+        device = "cpu"
     args.out.mkdir(parents=True, exist_ok=True)
 
     train_rows = read_manifest(args.train)
@@ -106,12 +115,13 @@ def main() -> int:
 
     train_ds = Lines(train_rows, charset, augment=args.aug)
     val_ds = Lines(val_rows, charset)
+    collate_fn = partial(collate, pad_to=args.pad_to)
     train_loader = DataLoader(
-        train_ds, batch_size=args.batch, shuffle=True, collate_fn=collate,
+        train_ds, batch_size=args.batch, shuffle=True, collate_fn=collate_fn,
         num_workers=args.workers, drop_last=len(train_ds) > args.batch,
     )
     val_loader = DataLoader(
-        val_ds, batch_size=args.batch, shuffle=False, collate_fn=collate,
+        val_ds, batch_size=args.batch, shuffle=False, collate_fn=collate_fn,
         num_workers=args.workers,
     )
 
@@ -128,6 +138,11 @@ def main() -> int:
         if "opt" in ck:
             opt.load_state_dict(ck["opt"])
         start_epoch = int(ck.get("epoch", 0)) + 1
+        if ck.get("epochs") != args.epochs:
+            # A longer budget starts a new cosine cycle; the stored lr is the old
+            # cycle's last value (0 for a run that finished), so take --lr again.
+            for group in opt.param_groups:
+                group["lr"] = args.lr
         if "sched" in ck and ck.get("epochs") == args.epochs:
             sched.load_state_dict(ck["sched"])
         else:
@@ -136,7 +151,9 @@ def main() -> int:
             )
         best = float(ck.get("best", math.inf))
         best_epoch = ck.get("best_epoch")
-        print(f"resumed {args.resume} at epoch {start_epoch}, best {best:.4f}")
+        if args.reset_best:
+            best, best_epoch = math.inf, None
+        print(f"resumed {args.resume} at epoch {start_epoch}, best {best:.4f}, lr {opt.param_groups[0]['lr']:.2e}")
 
     metrics = {
         "best_val_cer": best if best < math.inf else None,

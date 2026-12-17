@@ -12,6 +12,19 @@ from torch.utils.data import Dataset
 
 HEIGHT = 48
 
+# A batch is padded to one of these widths instead of its exact maximum. Every
+# new tensor width makes oneDNN build and JIT a fresh set of primitives (~0.5 s
+# on the Arc B580), and line widths vary enough that an exact-width batch would
+# pay it almost every step; buckets are compiled once and then reused.
+WIDTH_BUCKETS = (256, 384, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048, 2560)
+
+
+def pad_width(w: int) -> int:
+    for b in WIDTH_BUCKETS:
+        if w <= b:
+            return b
+    return WIDTH_BUCKETS[-1]
+
 
 def flatten(g: np.ndarray) -> np.ndarray:
     """Dark text on white from any line crop (the runtime's `_flatten`)."""
@@ -168,9 +181,14 @@ class Lines(Dataset):
         return torch.from_numpy(x), self.charset.encode(text), text
 
 
-def collate(batch):
+def collate(batch, pad_to: int | None = None):
     xs, ys, texts = zip(*batch)
     w = max(x.shape[2] for x in xs)
+    # pad_to gives every batch the same width. On the Arc B580 a new width
+    # compiles a fresh set of oneDNN kernels while the previous ones run, and
+    # that mix eventually wedges the GPU (UR_RESULT_ERROR_DEVICE_LOST); one
+    # shape per run is stable. Without it, bucket to the next fixed width.
+    w = max(pad_to, w) if pad_to else pad_width(w)
     out = torch.zeros(len(xs), 3, HEIGHT, w)
     for i, x in enumerate(xs):
         out[i, :, :, : x.shape[2]] = x
